@@ -112,6 +112,22 @@ export const api = {
     requestJson<ReplayData>(`/api/rooms/${encodeURIComponent(roomId)}/replay`),
 }
 
+export function triggerReplayBlobDownload(replay: ReplayData, roomId?: string): void {
+  const blob = new Blob([JSON.stringify(replay, null, 2)], {
+    type: 'application/json;charset=utf-8',
+  })
+  const url = URL.createObjectURL(blob)
+  const a = document.createElement('a')
+  const stamp = (replay.createdAt || new Date().toISOString()).slice(0, 19).replace(/[:T]/g, '-')
+  const tag = roomId ? `${roomId}-${stamp}` : `${replay.config.mapId ?? 'tank'}-${stamp}`
+  a.href = url
+  a.download = `ai-arena-replay-${tag}.json`
+  document.body.appendChild(a)
+  a.click()
+  document.body.removeChild(a)
+  URL.revokeObjectURL(url)
+}
+
 export function buildSpectateWsUrl(roomId: string): string {
   const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:'
   return `${proto}//${window.location.host}/ws/spectate?roomId=${encodeURIComponent(roomId)}`

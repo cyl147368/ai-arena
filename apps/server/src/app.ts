@@ -285,12 +285,19 @@ export async function buildServer(opts: BuildServerOptions = {}): Promise<Server
     return detail
   })
 
-  // 获取已完成房间的回放数据（绝不包含任何 API Key）
+  // 获取已完成房间的回放数据（绝不包含任何 API Key，支持 ?download=1 直接触发文件下载）
   app.get('/api/rooms/:roomId/replay', async (req, reply) => {
     const { roomId } = req.params as { roomId: string }
+    const query = (req.query ?? {}) as Record<string, string | undefined>
     const replay = roomManager.getReplay(roomId)
     if (!replay) {
       return reply.code(404).send({ error: 'REPLAY_NOT_FOUND', message: '回放尚未生成或已过期' })
+    }
+    if (query.download === '1') {
+      const safeFile = `ai-arena-${roomId.replace(/[^A-Za-z0-9_-]/g, '')}.json`
+      reply.header('Content-Disposition', `attachment; filename="${safeFile}"`)
+      reply.header('Content-Type', 'application/json; charset=utf-8')
+      return JSON.stringify(replay, null, 2)
     }
     return replay
   })

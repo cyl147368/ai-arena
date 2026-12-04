@@ -10,6 +10,7 @@ export interface MatchSummaryModalProps {
   rematchBusy?: boolean
   onRematch?: () => void
   onWatchReplay?: () => void
+  onDownloadReplay?: () => void
   onCloseOverlay: () => void
   onBackToLobby: () => void
 }
@@ -23,6 +24,7 @@ export function MatchSummaryModal({
   rematchBusy,
   onRematch,
   onWatchReplay,
+  onDownloadReplay,
   onCloseOverlay,
   onBackToLobby,
 }: MatchSummaryModalProps) {
@@ -167,7 +169,12 @@ export function MatchSummaryModal({
           )}
           {onWatchReplay && (
             <button className="btn btn-cyan" onClick={onWatchReplay}>
-              🎬 观看本局回放 / 导出 JSON
+              🎬 观看本局回放
+            </button>
+          )}
+          {onDownloadReplay && (
+            <button className="btn btn-cyan" onClick={onDownloadReplay}>
+              ⬇ 下载回放 (.json)
             </button>
           )}
           <button className="btn" onClick={onCloseOverlay}>

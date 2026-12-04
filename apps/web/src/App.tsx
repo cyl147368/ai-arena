@@ -1,7 +1,13 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
 import type { GameResult, PlayerMeta, ReplayData } from '@ai-arena/engine-core'
 import type { TankSpectatorState, TankWelcomeState } from '@ai-arena/game-tank'
-import { api, buildSpectateWsUrl, type CreateCustomBattleRequest, type RoomSummary } from './api'
+import {
+  api,
+  buildSpectateWsUrl,
+  triggerReplayBlobDownload,
+  type CreateCustomBattleRequest,
+  type RoomSummary,
+} from './api'
 import { BattleView } from './components/BattleView'
 import { JoinForm } from './components/JoinForm'
 import { MatchSummaryModal } from './components/MatchSummaryModal'
@@ -178,6 +184,15 @@ export function App() {
     }
   }
 
+  const handleDownloadRoomReplay = async (roomId: string) => {
+    try {
+      const replay = await api.getReplay(roomId)
+      triggerReplayBlobDownload(replay, roomId)
+    } catch (err) {
+      alert(err instanceof Error ? err.message : '下载回放失败')
+    }
+  }
+
   const handleImportReplayFile = (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0]
     if (!file) return
@@ -309,12 +324,21 @@ export function App() {
                         </button>
                       )}
                       {r.hasReplay && (
-                        <button
-                          className="btn btn-cyan"
-                          onClick={() => handleOpenRoomReplay(r.roomId)}
-                        >
-                          观看回放
-                        </button>
+                        <>
+                          <button
+                            className="btn btn-cyan"
+                            onClick={() => void handleOpenRoomReplay(r.roomId)}
+                          >
+                            观看回放
+                          </button>
+                          <button
+                            className="btn"
+                            onClick={() => void handleDownloadRoomReplay(r.roomId)}
+                            title="下载该局回放 JSON 文件到本地"
+                          >
+                            ⬇ 下载回放
+                          </button>
+                        </>
                       )}
                     </div>
                   </div>
@@ -368,12 +392,20 @@ export function App() {
                   </button>
                 )}
                 {gameOverResults && (
-                  <button
-                    className="btn btn-cyan"
-                    onClick={() => handleOpenRoomReplay(screen.roomId)}
-                  >
-                    回放本局 / 导出 JSON
-                  </button>
+                  <>
+                    <button
+                      className="btn btn-cyan"
+                      onClick={() => void handleOpenRoomReplay(screen.roomId)}
+                    >
+                      观看回放
+                    </button>
+                    <button
+                      className="btn"
+                      onClick={() => void handleDownloadRoomReplay(screen.roomId)}
+                    >
+                      ⬇ 下载回放
+                    </button>
+                  </>
                 )}
                 <button className="btn" onClick={() => setScreen({ view: 'lobby' })}>
                   离开观战
@@ -409,6 +441,7 @@ export function App() {
                 rematchBusy={rematchBusy}
                 onRematch={handleRematch}
                 onWatchReplay={() => void handleOpenRoomReplay(screen.roomId)}
+                onDownloadReplay={() => void handleDownloadRoomReplay(screen.roomId)}
                 onCloseOverlay={() => setShowSummaryModal(false)}
                 onBackToLobby={() => setScreen({ view: 'lobby' })}
               />

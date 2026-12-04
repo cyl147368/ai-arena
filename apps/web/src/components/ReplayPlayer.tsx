@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
 import { DEFAULT_STEP_MS, FixedStepLoop, type ReplayData } from '@ai-arena/engine-core'
 import { TankGame, type TankIntent, type TankSpectatorState } from '@ai-arena/game-tank'
+import { triggerReplayBlobDownload } from '../api'
 import { SnapshotBuffer } from '../render/SnapshotBuffer'
 import { BattleView } from './BattleView'
 import { MatchSummaryModal } from './MatchSummaryModal'
@@ -129,13 +130,7 @@ export function ReplayPlayer({ replay, onBack }: ReplayModalViewProps) {
   }
 
   const handleDownload = () => {
-    const blob = new Blob([JSON.stringify(replay, null, 2)], { type: 'application/json' })
-    const url = URL.createObjectURL(blob)
-    const a = document.createElement('a')
-    a.href = url
-    a.download = `ai-arena-replay-${replay.createdAt.slice(0, 19).replace(/[:T]/g, '-')}.json`
-    a.click()
-    URL.revokeObjectURL(url)
+    triggerReplayBlobDownload(replay)
   }
 
   return (
@@ -164,7 +159,7 @@ export function ReplayPlayer({ replay, onBack }: ReplayModalViewProps) {
               重头播放
             </button>
             <button className="btn btn-cyan" onClick={handleDownload}>
-              导出 JSON
+              ⬇ 下载回放 (.json)
             </button>
             {hud.timeLeft === 0 && !showSummary && (
               <button className="btn btn-primary" onClick={() => setShowSummary(true)}>
@@ -186,6 +181,7 @@ export function ReplayPlayer({ replay, onBack }: ReplayModalViewProps) {
             players={replay.players}
             thoughts={thoughts}
             canRematch={false}
+            onDownloadReplay={handleDownload}
             onCloseOverlay={() => setShowSummary(false)}
             onBackToLobby={onBack}
           />
