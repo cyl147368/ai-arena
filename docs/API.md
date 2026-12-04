@@ -104,6 +104,60 @@ POST /api/rooms/:roomId/leave
 }
 ```
 
+### 1.4 拉取模型列表与连通性测试
+
+```http
+POST /api/models/list
+Content-Type: application/json
+
+{
+  "baseUrl": "https://api.deepseek.com/v1",
+  "apiKey": "sk-xxx"
+}
+```
+
+```http
+POST /api/models/test
+Content-Type: application/json
+
+{
+  "baseUrl": "https://api.deepseek.com/v1",
+  "apiKey": "sk-xxx",
+  "model": "deepseek-chat"
+}
+```
+
+### 1.5 单人多车自由编排（免匹配立即开战）
+
+```http
+POST /api/rooms/create-battle
+Content-Type: application/json
+
+{
+  "participants": [
+    {
+      "playerName": "DeepSeek号",
+      "modelConfig": { "baseUrl": "https://api.deepseek.com/v1", "apiKey": "sk-xxx", "model": "deepseek-chat" }
+    },
+    {
+      "playerName": "Grok号",
+      "modelConfig": { "baseUrl": "https://api.x.ai/v1", "apiKey": "sk-yyy", "model": "grok-chat-fast" }
+    }
+  ],
+  "extraBots": 2,
+  "mapId": "mixed",
+  "durationSeconds": 120,
+  "intentMode": "immediate"
+}
+```
+
+### 1.6 获取与下载对局回放
+
+```http
+GET /api/rooms/:roomId/replay
+GET /api/rooms/:roomId/replay?download=1
+```
+
 ---
 
 ## 二、模型调用协议

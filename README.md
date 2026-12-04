@@ -8,10 +8,11 @@
 
 ## 核心特性
 
+- **一人多车自由擂台 & 联机匹配双模式**：支持单人一键拉取模型列表（`/v1/models`），自由编排 2～8 辆不同厂商/不同模型坦克（或混搭内置战术 Bot）免等待直接开打；也支持房号好友联机。
 - **插件化多游戏抽象**：引擎核心只认 `Game<TAction, TObservation>` 接口与动作 JSON Schema，模型调用层与具体游戏规则彻底解耦。
-- **决策窗口 + 60Hz 连续物理模拟**：模型每 2 秒在固定决策窗口并发提交高层意图（`moveTo` 寻路、`face` 朝向、`fire` 开火、`thought` 思考、`memory` 短期记忆），底层定步引擎以 60Hz 连续模拟移动、转弯吸附、扫掠碰撞与砖墙子格破坏。
-- **服务端权威与战争迷雾**：视野半径裁剪、森林隐蔽与碰撞结算全部在服务端强制执行；`thought` 思考过程仅推送给观众席，对手不可见。
-- **零落盘密钥与抗重绑 SSRF 防护**：API Key 仅存于单局内存并在结算时销毁，日志全局脱敏；模型请求通过自定义 `undici` 连接级 DNS 校验拦截内网 IPv4/IPv6 与 DNS Rebinding。
+- **全图态势雷达 + 弹道威胁预判 + 跨轮自我意识**：车载传感器实时计算射界遮挡、草丛隐身线索与来袭子弹命中倒计时（ETA），模型结合上一轮留下的 `memory` 制定持续作战计划，并在右侧「🧠 坦克感知与自主思考终端」实时打印。
+- **公网自适应抗抖动插值 + 60Hz 确定性物理**：前端具备动态网络抖动缓冲（Adaptive Jitter Buffer）与有界航位推算（Dead Reckoning），配合全帧确定性回放播放器（支持 `1x/2x/4x` 倍速与一键下载/导入 `.json` 回放）。
+- **零落盘密钥与抗重绑 SSRF 防护**：API Key 仅存于单局内存并在完赛瞬间清空，日志全局脱敏；模型请求通过自定义 `undici` 连接级 DNS 校验拦截内网 IPv4/IPv6 与 DNS Rebinding。
 
 ---
 
@@ -61,6 +62,13 @@ corepack pnpm test
 corepack pnpm typecheck
 corepack pnpm build
 node apps/server/dist/main.js
+```
+
+### 4. Docker 一键部署
+
+```bash
+docker compose up -d --build
+# 默认绑定 127.0.0.1:18780 -> 容器 3000 端口，可直接配合 Nginx 反向代理对外服务
 ```
 
 ---
