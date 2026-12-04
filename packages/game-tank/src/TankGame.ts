@@ -381,6 +381,33 @@ export class TankGame
     return events
   }
 
+  /** 检查同一行或同一列两点之间的射界情况 */
+  private analyzeLineOfFire(c1: number, r1: number, c2: number, r2: number): string {
+    if (c1 !== c2 && r1 !== r2) {
+      return 'not_aligned'
+    }
+    let hasBrick = false
+    if (r1 === r2) {
+      const dir = c2 > c1 ? 'right' : 'left'
+      const lo = Math.min(c1, c2) + 1
+      const hi = Math.max(c1, c2) - 1
+      for (let c = lo; c <= hi; c += 1) {
+        if (this.map.hasSteelInBlock(c, r1)) return `blocked_by_steel_${dir}`
+        if (this.map.hasBrickInBlock(c, r1)) hasBrick = true
+      }
+      return hasBrick ? `brick_cover_${dir}_destructible` : `clear_shot_${dir}`
+    } else {
+      const dir = r2 > r1 ? 'down' : 'up'
+      const lo = Math.min(r1, r2) + 1
+      const hi = Math.max(r1, r2) - 1
+      for (let r = lo; r <= hi; r += 1) {
+        if (this.map.hasSteelInBlock(c1, r)) return `blocked_by_steel_${dir}`
+        if (this.map.hasBrickInBlock(c1, r)) hasBrick = true
+      }
+      return hasBrick ? `brick_cover_${dir}_destructible` : `clear_shot_${dir}`
+    }
+  }
+
   observe(playerId: string): TankObservation {
     const slot = this.slots.get(playerId)
     if (!slot) {
@@ -390,44 +417,103 @@ export class TankGame
     const { tank } = slot
     const myCenterX = tank.x + TANK_SIZE / 2
     const myCenterY = tank.y + TANK_SIZE / 2
-    const visionPx = ARENA_VISION_BLOCKS * BLOCK_SIZE
+    const bulletRadarPx = 15 * BLOCK_SIZE
     const forestVisionPx = ARENA_FOREST_VISION_BLOCKS * BLOCK_SIZE
 
     const myBlockCol = Math.round(tank.x / BLOCK_SIZE)
     const myBlockRow = Math.round(tank.y / BLOCK_SIZE)
 
     const enemies: TankObservation['enemies'] = []
+    const tacticalAlerts: string[] = []
+    let stealthedEnemyCount = 0
+
+    // 1. 全图态势雷达扫描敌坦（仅森林盲区内 >2 格的目标隐身）
     for (const other of this.slots.values()) {
       if (other.meta.id === playerId || !other.tank.alive) continue
       const ecx = other.tank.x + TANK_SIZE / 2
       const ecy = other.tank.y + TANK_SIZE / 2
-      const dist = Math.hypot(ecx - myCenterX, ecy - myCenterY)
-      if (dist > visionPx) continue
+      const distPx = Math.hypot(ecx - myCenterX, ecy - myCenterY)
 
       const inForest = this.map.isForestAtPixel(ecx, ecy)
-      if (inForest && dist > forestVisionPx) continue
+      if (inForest && distPx > forestVisionPx) {
+        stealthedEnemyCount += 1
+        continue
+      }
+
+      const eCol = Math.round(other.tank.x / BLOCK_SIZE)
+      const eRow = Math.round(other.tank.y / BLOCK_SIZE)
+      const lof = this.analyzeLineOfFire(myBlockCol, myBlockRow, eCol, eRow)
+
+      if (lof.startsWith('clear_shot_')) {
+        const aimDir = lof.replace('clear_shot_', '')
+        tacticalAlerts.push(
+          `🎯 绝佳射界：敌坦 ${other.meta.name} 在 [${eCol},${eRow}] 与你无遮挡同轴！朝 ${aimDir} 开火即可命中（同时警惕对方对射）`,
+        )
+      }
 
       enemies.push({
         id: other.meta.id,
         name: other.meta.name,
-        pos: [Math.round(other.tank.x / BLOCK_SIZE), Math.round(other.tank.y / BLOCK_SIZE)],
+        pos: [eCol, eRow],
         face: other.tank.direction,
-        hp: other.tank.hp,
+        distanceBlocks: Number((distPx / BLOCK_SIZE).toFixed(1)),
+        lineOfFire: lof,
         invincible: other.tank.helmetDuration > 0,
       })
     }
 
+    if (stealthedEnemyCount > 0) {
+      tacticalAlerts.push(
+        `🌲 隐蔽警告：雷达发现场上另有 ${stealthedEnemyCount} 辆敌坦潜伏在森林盲区，经过森林旁请提前扫射或绕行`,
+      )
+    }
+
+    // 2. 感知周边飞行子弹并计算精确命中预警（ETA）
     const visibleBullets: TankObservation['bullets'] = []
     for (const b of this.bullets) {
       const dist = Math.hypot(b.x - myCenterX, b.y - myCenterY)
-      if (dist <= visionPx) {
-        visibleBullets.push({
-          pos: [Math.round(b.x), Math.round(b.y)],
-          gridPos: [Math.floor(b.x / BLOCK_SIZE), Math.floor(b.y / BLOCK_SIZE)],
-          dir: b.direction,
-          owner: b.ownerId,
-        })
+      if (dist > bulletRadarPx) continue
+
+      let willHitMe = false
+      let etaSeconds: number | undefined
+      if (b.ownerId !== playerId && tank.alive) {
+        const dx = myCenterX - b.x
+        const dy = myCenterY - b.y
+        if (b.direction === 'right' && dx > 0 && Math.abs(dy) < 12) {
+          willHitMe = true
+          etaSeconds = Number((dx / (b.speed * 1000)).toFixed(2))
+        } else if (b.direction === 'left' && dx < 0 && Math.abs(dy) < 12) {
+          willHitMe = true
+          etaSeconds = Number((-dx / (b.speed * 1000)).toFixed(2))
+        } else if (b.direction === 'down' && dy > 0 && Math.abs(dx) < 12) {
+          willHitMe = true
+          etaSeconds = Number((dy / (b.speed * 1000)).toFixed(2))
+        } else if (b.direction === 'up' && dy < 0 && Math.abs(dx) < 12) {
+          willHitMe = true
+          etaSeconds = Number((-dy / (b.speed * 1000)).toFixed(2))
+        }
       }
+
+      const gCol = Math.floor(b.x / BLOCK_SIZE)
+      const gRow = Math.floor(b.y / BLOCK_SIZE)
+      if (willHitMe) {
+        const dodgeHint =
+          b.direction === 'left' || b.direction === 'right'
+            ? '立即修改 moveTo 向上或向下移动躲避'
+            : '立即修改 moveTo 向左或向右移动躲避'
+        tacticalAlerts.push(
+          `⚠️ 致命弹道预警：来自 ${b.ownerId} 的炮弹位于 [${gCol},${gRow}] 正朝 ${b.direction} 飞向你（预计 ${etaSeconds}s 命中），${dodgeHint}！`,
+        )
+      }
+
+      visibleBullets.push({
+        pos: [Math.round(b.x), Math.round(b.y)],
+        gridPos: [gCol, gRow],
+        dir: b.direction,
+        owner: b.ownerId,
+        willHitMe,
+        ...(etaSeconds !== undefined ? { etaSeconds } : {}),
+      })
     }
 
     // 构建紧凑局部字符视野图（大幅压缩 Token 开销，让模型一眼看清同行/同列掩体与弹道）
@@ -477,7 +563,9 @@ export class TankGame
         invincible: tank.helmetDuration > 0,
       },
       enemies,
+      stealthedEnemyCount,
       bullets: visibleBullets,
+      tacticalAlerts,
       localView: {
         colRange: [minCol, maxCol],
         rowRange: [minRow, maxRow],
@@ -520,7 +608,18 @@ export class TankGame
       moving: slot.tank.moving,
       helmetMs: Math.round(slot.tank.helmetDuration),
       respawnMs: Math.round(slot.tank.respawnTimer),
+      targetPos: slot.controller.getTargetBlock(),
+      firing: slot.controller.fire(slot.tank, {
+        world: { map: this.map, tanks: [] },
+        map: this.map,
+        spotGraph: this.spotGraph,
+        tanks: [],
+        bullets: this.bullets,
+        timeMs: this.elapsedMs,
+        random: this.random,
+      }, 0),
       thought: slot.controller.getThought(),
+      plan: slot.controller.getMemory() ?? null,
     }))
 
     const bullets = this.bullets.map((b) => ({

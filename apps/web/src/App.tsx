@@ -39,7 +39,8 @@ export function App() {
     tick: number
     timeLeft: number
     scoreboard: TankSpectatorState['scoreboard']
-  }>({ tick: 0, timeLeft: 0, scoreboard: [] })
+    tanks: TankSpectatorState['tanks']
+  }>({ tick: 0, timeLeft: 0, scoreboard: [], tanks: [] })
   const [thoughts, setThoughts] = useState<ThoughtEntry[]>([])
   const [gameOverResults, setGameOverResults] = useState<GameResult[] | null>(null)
   const [showSummaryModal, setShowSummaryModal] = useState(false)
@@ -74,7 +75,7 @@ export function App() {
     setHasTerrain(false)
     setRoomPlayers([])
     setWaitingInfo(null)
-    setHud({ tick: 0, timeLeft: 0, scoreboard: [] })
+    setHud({ tick: 0, timeLeft: 0, scoreboard: [], tanks: [] })
     setThoughts([])
     setGameOverResults(null)
     setShowSummaryModal(false)
@@ -117,6 +118,7 @@ export function App() {
               tick: snap.tick,
               timeLeft: snap.timeLeft,
               scoreboard: snap.scoreboard,
+              tanks: snap.tanks,
             })
           }
         } else if (msg.type === 'game_over') {
@@ -126,6 +128,7 @@ export function App() {
           }
           // 强制将倒计时精准归零并弹出战报总结大屏！
           setHud((prev) => ({
+            ...prev,
             tick: Math.max(prev.tick, latestTick),
             timeLeft: 0,
             scoreboard: latestScoreboard.length > 0 ? latestScoreboard : prev.scoreboard,
@@ -459,7 +462,7 @@ export function App() {
 
           <div className="sidebar-stack">
             <Scoreboard scoreboard={hud.scoreboard} gameOverResults={gameOverResults} />
-            <ThoughtFeed entries={thoughts} />
+            <ThoughtFeed entries={thoughts} liveTanks={hud.tanks} />
           </div>
         </div>
       )}

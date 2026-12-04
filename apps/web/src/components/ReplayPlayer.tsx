@@ -20,7 +20,8 @@ export function ReplayPlayer({ replay, onBack }: ReplayModalViewProps) {
     tick: number
     timeLeft: number
     scoreboard: TankSpectatorState['scoreboard']
-  }>({ tick: 0, timeLeft: 0, scoreboard: [] })
+    tanks: TankSpectatorState['tanks']
+  }>({ tick: 0, timeLeft: 0, scoreboard: [], tanks: [] })
   const [thoughts, setThoughts] = useState<ThoughtEntry[]>([])
   const [showSummary, setShowSummary] = useState(false)
   const [restartToken, setRestartToken] = useState(0)
@@ -52,6 +53,7 @@ export function ReplayPlayer({ replay, onBack }: ReplayModalViewProps) {
       tick: initSnap.tick,
       timeLeft: initSnap.timeLeft,
       scoreboard: initSnap.scoreboard,
+      tanks: initSnap.tanks,
     })
     setThoughts([])
     setShowSummary(false)
@@ -80,6 +82,7 @@ export function ReplayPlayer({ replay, onBack }: ReplayModalViewProps) {
           tick: sim.currSnap.tick,
           timeLeft: 0,
           scoreboard: sim.currSnap.scoreboard,
+          tanks: sim.currSnap.tanks,
         })
         setShowSummary(true)
       }
@@ -120,6 +123,7 @@ export function ReplayPlayer({ replay, onBack }: ReplayModalViewProps) {
           tick: sim.currSnap.tick,
           timeLeft: isDone ? 0 : sim.currSnap.timeLeft,
           scoreboard: sim.currSnap.scoreboard,
+          tanks: sim.currSnap.tanks,
         })
         if (isDone && !sim.endedTriggered) {
           sim.endedTriggered = true
@@ -199,7 +203,7 @@ export function ReplayPlayer({ replay, onBack }: ReplayModalViewProps) {
 
       <div className="sidebar-stack">
         <Scoreboard scoreboard={hud.scoreboard} gameOverResults={replay.results} />
-        <ThoughtFeed entries={thoughts} />
+        <ThoughtFeed entries={thoughts} liveTanks={hud.tanks} />
       </div>
     </div>
   )

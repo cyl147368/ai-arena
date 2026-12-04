@@ -79,6 +79,10 @@ export class LlmController implements TankController {
     return this.lastMemory
   }
 
+  getTargetBlock(): [number, number] | null {
+    return this.activeTargetBlock ?? (this.currentIntent?.moveTo ? [this.currentIntent.moveTo[0], this.currentIntent.moveTo[1]] : null)
+  }
+
   private detectIncomingBullet(tank: Tank, bullets: Bullet[]): Bullet | null {
     const cx = tank.x + TANK_SIZE / 2
     const cy = tank.y + TANK_SIZE / 2

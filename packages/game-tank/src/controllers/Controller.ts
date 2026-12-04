@@ -20,4 +20,5 @@ export interface TankController {
   fire(tank: Tank, ctx: AIContext, delta: number): boolean
   getThought(): string | null
   getMemory(): string | undefined
+  getTargetBlock(): [number, number] | null
 }

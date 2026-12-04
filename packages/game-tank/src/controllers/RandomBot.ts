@@ -20,7 +20,9 @@ export class RandomBot implements TankController {
   private engageDir: Direction | null = null
   private engageRemainMs = 0
   private wantFire = false
-  private thought: string | null = '初始化巡逻模块'
+  private currentTarget: [number, number] | null = null
+  private thought: string | null = '雷达启动：正在扫描全图敌坦与弹道态势'
+  private plan = '抢占掩体走廊建立交叉火力'
 
   constructor(readonly playerId: string) {}
 
@@ -29,7 +31,11 @@ export class RandomBot implements TankController {
   }
 
   getMemory(): string | undefined {
-    return undefined
+    return this.plan
+  }
+
+  getTargetBlock(): [number, number] | null {
+    return this.currentTarget
   }
 
   private findThreateningBullet(tank: Tank, bullets: Bullet[]): Bullet | null {
@@ -89,7 +95,10 @@ export class RandomBot implements TankController {
       this.engageRemainMs = 0
       this.follower.reset()
       this.wantFire = true
-      this.thought = '发现来袭炮弹，侧向紧急规避！'
+      const bCol = Math.floor(threat.x / BLOCK_SIZE)
+      const bRow = Math.floor(threat.y / BLOCK_SIZE)
+      this.thought = `感知到 [${bCol},${bRow}] 处炮弹朝 ${threat.direction} 袭来，立即向 ${this.dodgeDir} 侧移规避并反击！`
+      this.plan = `先脱离弹道威胁线，再反打发射源 ${threat.ownerId}`
       return { type: 'move', direction: this.dodgeDir }
     }
 
@@ -111,7 +120,10 @@ export class RandomBot implements TankController {
         this.engageDir = primaryDirectionTo(tank, enemy)
         this.engageRemainMs = 420
         this.wantFire = true
-        this.thought = `锁定同轴目标 ${enemy.name}，精准射击！`
+        const eCol = Math.round(enemy.x / BLOCK_SIZE)
+        const eRow = Math.round(enemy.y / BLOCK_SIZE)
+        this.thought = `感知到 ${enemy.name} 位于 [${eCol},${eRow}] 与我同轴对齐，果断转向 ${this.engageDir} 连发压制！`
+        this.plan = `封锁 ${enemy.name} 走位路线争取一击必杀`
         if (tank.direction !== this.engageDir) {
           return { type: 'turn', direction: this.engageDir }
         }
@@ -125,15 +137,28 @@ export class RandomBot implements TankController {
       const startSpot = ctx.spotGraph.tankPosToSpot(tank)
 
       let targetSpot: number
-      if (enemies.length > 0 && ctx.random() < 0.7) {
+      if (enemies.length > 0 && ctx.random() < 0.72) {
         const targetEnemy = enemies[Math.floor(ctx.random() * enemies.length)]
-        targetSpot = ctx.spotGraph.tankPosToSpot(targetEnemy)
-        this.thought = `包抄追击 ${targetEnemy.name}`
+        const eCol = Math.round(targetEnemy.x / BLOCK_SIZE)
+        const eRow = Math.round(targetEnemy.y / BLOCK_SIZE)
+        // 规划运动到与敌人同行或同列的侧翼射击位
+        const myCol = Math.round(tank.x / BLOCK_SIZE)
+        const myRow = Math.round(tank.y / BLOCK_SIZE)
+        const flankCol = ctx.random() < 0.5 ? eCol : myCol
+        const flankRow = flankCol === eCol ? myRow : eRow
+        const safeCol = Math.max(1, Math.min(ctx.map.dims.widthBlocks - 2, flankCol))
+        const safeRow = Math.max(1, Math.min(ctx.map.dims.heightBlocks - 2, flankRow))
+        this.currentTarget = [safeCol, safeRow]
+        targetSpot = ctx.spotGraph.blockToSpot(safeCol, safeRow)
+        this.thought = `侦测到 ${targetEnemy.name} 在 [${eCol},${eRow}]（朝向 ${targetEnemy.direction}），绕往 [${safeCol},${safeRow}] 抢占同轴射击线`
+        this.plan = `抵达 [${safeCol},${safeRow}] 后切入侧翼远程狙击 ${targetEnemy.name}`
       } else {
-        const randCol = 1 + Math.floor(ctx.random() * (ctx.map.dims.widthBlocks - 2))
-        const randRow = 1 + Math.floor(ctx.random() * (ctx.map.dims.heightBlocks - 2))
+        const randCol = 2 + Math.floor(ctx.random() * (ctx.map.dims.widthBlocks - 4))
+        const randRow = 2 + Math.floor(ctx.random() * (ctx.map.dims.heightBlocks - 4))
+        this.currentTarget = [randCol, randRow]
         targetSpot = ctx.spotGraph.blockToSpot(randCol, randRow)
-        this.thought = `机动前往战区 (${randCol}, ${randRow})`
+        this.thought = `当前射界受阻，机动前往战区 [${randCol},${randRow}] 侦察并寻找掩体`
+        this.plan = `控制 [${randCol},${randRow}] 路口视野并监听草丛动向`
       }
 
       const path = findPath(ctx.spotGraph, startSpot, targetSpot, true)

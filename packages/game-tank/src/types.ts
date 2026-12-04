@@ -83,16 +83,21 @@ export interface TankObservation {
     name: string
     pos: [number, number]
     face: Direction
-    hp: number
+    distanceBlocks: number
+    lineOfFire: string
     invincible: boolean
   }>
+  stealthedEnemyCount: number
   bullets: Array<{
     pos: [number, number]
     gridPos: [number, number]
     dir: Direction
     owner: string
+    willHitMe: boolean
+    etaSeconds?: number
   }>
-  /** 以自身为中心的局部字符视野图（每行格式 "r08: ..B.@..E."），大幅降低 Token 并提升模型空间直觉 */
+  tacticalAlerts: string[]
+  /** 以自身为中心的局部字符视野图（每行格式 "y08:..B.@..E."），大幅降低 Token 并提升模型空间直觉 */
   localView: {
     colRange: [number, number]
     rowRange: [number, number]
@@ -136,7 +141,10 @@ export interface TankSpectatorState {
     moving: boolean
     helmetMs: number
     respawnMs: number
+    targetPos: [number, number] | null
+    firing: boolean
     thought: string | null
+    plan: string | null
   }>
   bullets: Array<{
     id: number

@@ -49,16 +49,18 @@ describe('TankGame Arena FFA Determinism, Fog of War & LlmController', () => {
       memory: 'p1 可能在左上角',
     })
 
-    // First observation includes compact localView; p2 is at another corner (>10 blocks away)
+    // Open-ground enemies are detected on battlefield radar, but their secret thoughts stay hidden!
     const obs1 = game.observe('p1')
     expect(obs1.localView.rows.length).toBeGreaterThan(0)
-    expect(obs1.enemies.length).toBe(0)
+    expect(obs1.enemies.length).toBe(1)
+    expect(obs1.enemies[0].lineOfFire).toBeDefined()
     expect(JSON.stringify(obs1)).not.toContain('秘密计划')
 
-    // Spectator sees thoughts of all tanks
+    // Spectator sees both thought and active plan (memory) of all tanks
     const spec = game.spectatorState()
     const p2Spec = spec.tanks.find((t) => t.id === 'p2')
     expect(p2Spec?.thought).toBe('秘密计划：绕后偷袭 p1')
+    expect(p2Spec?.plan).toBe('p1 可能在左上角')
 
     // p2 receives its own lastMemory in next observation
     const obs2 = game.observe('p2')
@@ -73,9 +75,11 @@ describe('TankGame Arena FFA Determinism, Fog of War & LlmController', () => {
     }
 
     // Now p2 is at (9, 6) inside forest, p1 is at (6, 6) — 3 blocks away (> 2 blocks forest stealth!)
+    // Radar hides p2's coordinates and reports stealthedEnemyCount = 1!
     const obsForestFar = game.observe('p1')
     expect(obsForestFar.me.pos).toEqual([6, 6])
     expect(obsForestFar.enemies.find((e) => e.id === 'p2')).toBeUndefined()
+    expect(obsForestFar.stealthedEnemyCount).toBe(1)
 
     // Move p1 to (8, 6) — 1 block away (<= 2 blocks), p2 inside forest becomes visible!
     game.applyAction('p1', { moveTo: [8, 6], face: 'right', fire: false })
