@@ -21,7 +21,7 @@ export function loadConfig(overrides: Partial<ServerConfig> = {}): ServerConfig 
     defaultMaxPlayers: 4,
     decisionIntervalMs: Number(process.env.DECISION_INTERVAL_MS ?? 2000),
     modelTimeoutMs: Number(process.env.MODEL_TIMEOUT_MS ?? 15000),
-    maxModelResponseBytes: Number(process.env.MAX_MODEL_RESPONSE_BYTES ?? 32768),
+    maxModelResponseBytes: Number(process.env.MAX_MODEL_RESPONSE_BYTES ?? 65536),
     allowPrivateModelUrl: process.env.ALLOW_PRIVATE_MODEL_URL === 'true',
     ...overrides,
   }

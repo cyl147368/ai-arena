@@ -38,6 +38,7 @@ export class MatchRunner {
   private readonly replayActions: ReplayActionRecord[] = []
 
   private timer: NodeJS.Timeout | null = null
+  private pingTimer: NodeJS.Timeout | null = null
   private lastWallTime = 0
   private finished = false
   private readonly decisionTicks: number
@@ -67,12 +68,29 @@ export class MatchRunner {
         this.stepOnce(dt)
       })
     }, 8)
+
+    // 每 15 秒发送 WS Ping 心跳帧，防止公网 NAT / Nginx / 代理掐断长观战连接
+    this.pingTimer = setInterval(() => {
+      for (const ws of this.spectators) {
+        if (ws.readyState === 1 && typeof ws.ping === 'function') {
+          try {
+            ws.ping()
+          } catch {
+            // ignore
+          }
+        }
+      }
+    }, 15_000)
   }
 
   stop(): void {
     if (this.timer) {
       clearInterval(this.timer)
       this.timer = null
+    }
+    if (this.pingTimer) {
+      clearInterval(this.pingTimer)
+      this.pingTimer = null
     }
     this.finished = true
   }
@@ -147,7 +165,7 @@ export class MatchRunner {
     const actionSchema = this.opts.game.actionSchema
 
     for (const player of this.opts.players) {
-      if (player.isBot) continue
+      if (player.isBot || this.offlinePlayers.has(player.id)) continue
       if (this.inFlightPlayers.has(player.id)) {
         // 真实云端模型推理耗时可能跨越 2s 窗口（例如 2.5s~6s），此时坦克继续平滑执行上一条意图，不计为错误
         continue

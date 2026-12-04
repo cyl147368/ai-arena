@@ -101,7 +101,7 @@ export class ModelCaller {
         { role: 'user', content: JSON.stringify(params.observation) },
       ],
       temperature: 0.4,
-      max_tokens: 1200,
+      max_tokens: 3000,
     }
 
     try {
@@ -111,6 +111,8 @@ export class ModelCaller {
         headers: {
           Authorization: `Bearer ${params.modelConfig.apiKey}`,
           'Content-Type': 'application/json',
+          Accept: 'application/json',
+          'User-Agent': 'OpenAI/JS 4.86.1',
         },
         body: JSON.stringify(payload),
         redirect: 'error',
@@ -125,11 +127,22 @@ export class ModelCaller {
       }
 
       const text = await readBodyWithLimit(res, this.opts.maxResponseBytes)
-      const parsedEnvelope = JSON.parse(text) as {
-        choices?: Array<{ message?: { content?: string } }>
+      if (text.trimStart().startsWith('<')) {
+        throw new Error(`Upstream gateway returned HTML page instead of JSON (HTTP ${res.status})`)
       }
-      const content = parsedEnvelope.choices?.[0]?.message?.content
-      if (typeof content !== 'string' || content.trim().length === 0) {
+      const parsedEnvelope = JSON.parse(text) as {
+        choices?: Array<{
+          message?: { content?: string | null; reasoning_content?: string | null }
+        }>
+      }
+      const msgObj = parsedEnvelope.choices?.[0]?.message
+      const content =
+        typeof msgObj?.content === 'string' && msgObj.content.trim().length > 0
+          ? msgObj.content
+          : typeof msgObj?.reasoning_content === 'string'
+            ? msgObj.reasoning_content
+            : ''
+      if (content.trim().length === 0) {
         throw new Error('Empty choices[0].message.content from model')
       }
 
@@ -174,6 +187,8 @@ export class ModelCaller {
         headers: {
           Authorization: `Bearer ${modelConfig.apiKey}`,
           'Content-Type': 'application/json',
+          Accept: 'application/json',
+          'User-Agent': 'OpenAI/JS 4.86.1',
         },
         body: JSON.stringify({
           model: modelConfig.model,
@@ -222,6 +237,7 @@ export class ModelCaller {
         headers: {
           Authorization: `Bearer ${params.apiKey}`,
           Accept: 'application/json',
+          'User-Agent': 'OpenAI/JS 4.86.1',
         },
         redirect: 'error',
         signal: AbortSignal.timeout(10000),
