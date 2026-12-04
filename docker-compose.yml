@@ -1,0 +1,20 @@
+services:
+  ai-arena:
+    build: .
+    container_name: ai-arena
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:18780:3000"
+    environment:
+      - NODE_ENV=production
+      - PORT=3000
+      - HOST=0.0.0.0
+      - LOG_LEVEL=info
+      - MAX_ROOMS=50
+      - DECISION_INTERVAL_MS=2000
+      - MODEL_TIMEOUT_MS=15000
+      - ALLOW_PRIVATE_MODEL_URL=false
+    deploy:
+      resources:
+        limits:
+          memory: 512M

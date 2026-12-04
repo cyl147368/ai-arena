@@ -1,0 +1,22 @@
+{
+  "name": "ai-arena",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "packageManager": "pnpm@12.26.0",
+  "scripts": {
+    "build": "corepack pnpm --filter @ai-arena/engine-core build && corepack pnpm --filter @ai-arena/game-tank build && corepack pnpm --filter @ai-arena/server build && corepack pnpm --filter @ai-arena/web build",
+    "typecheck": "corepack pnpm -r typecheck",
+    "test": "vitest run",
+    "test:watch": "vitest",
+    "dev:server": "corepack pnpm --filter @ai-arena/server dev",
+    "dev:web": "corepack pnpm --filter @ai-arena/web dev"
+  },
+  "devDependencies": {
+    "@types/node": "^22.13.4",
+    "tsup": "^8.3.6",
+    "tsx": "^4.19.2",
+    "typescript": "^5.7.3",
+    "vitest": "^3.0.5"
+  }
+}

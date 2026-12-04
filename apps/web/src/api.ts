@@ -1,0 +1,88 @@
+import type { GameResult, PlayerMeta, ReplayData } from '@ai-arena/engine-core'
+
+export interface RoomSummary {
+  roomId: string
+  gameId: string
+  mapId: string
+  status: 'waiting' | 'playing' | 'finished'
+  intentMode: 'window' | 'immediate'
+  playerCount: number
+  maxPlayers: number
+  spectatorCount: number
+  players: PlayerMeta[]
+  createdAt: number
+  results?: GameResult[]
+  hasReplay: boolean
+}
+
+export interface JoinRequest {
+  playerName: string
+  modelConfig: {
+    baseUrl: string
+    apiKey: string
+    model: string
+  }
+  room?: string
+  mapId?: string
+  maxPlayers?: number
+  durationSeconds?: number
+  intentMode?: 'window' | 'immediate'
+  fillWithBots?: boolean
+  verifyOnJoin?: boolean
+}
+
+async function requestJson<T>(url: string, init?: RequestInit): Promise<T> {
+  const res = await fetch(url, {
+    ...init,
+    headers: {
+      'Content-Type': 'application/json',
+      ...(init?.headers ?? {}),
+    },
+  })
+  const data = await res.json().catch(() => ({}))
+  if (!res.ok) {
+    throw new Error(data.message || data.error || `HTTP ${res.status}`)
+  }
+  return data as T
+}
+
+export const api = {
+  getRooms: () => requestJson<{ rooms: RoomSummary[] }>('/api/rooms'),
+
+  testModel: (cfg: { baseUrl: string; apiKey: string; model: string }) =>
+    requestJson<{ ok: boolean; latencyMs: number; sampleReply: string }>('/api/models/test', {
+      method: 'POST',
+      body: JSON.stringify(cfg),
+    }),
+
+  joinRoom: (payload: JoinRequest) =>
+    requestJson<{
+      status: 'waiting' | 'started'
+      roomId: string
+      playerId: string
+      message?: string
+    }>('/api/rooms/join', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  createDemoRoom: (mapId = 'mixed', botCount = 4, durationSeconds = 120) =>
+    requestJson<RoomSummary>('/api/rooms/demo', {
+      method: 'POST',
+      body: JSON.stringify({ mapId, botCount, durationSeconds }),
+    }),
+
+  startRoomNow: (roomId: string, fillWithBots = true) =>
+    requestJson<RoomSummary>(`/api/rooms/${encodeURIComponent(roomId)}/start`, {
+      method: 'POST',
+      body: JSON.stringify({ fillWithBots }),
+    }),
+
+  getReplay: (roomId: string) =>
+    requestJson<ReplayData>(`/api/rooms/${encodeURIComponent(roomId)}/replay`),
+}
+
+export function buildSpectateWsUrl(roomId: string): string {
+  const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:'
+  return `${proto}//${window.location.host}/ws/spectate?roomId=${encodeURIComponent(roomId)}`
+}
