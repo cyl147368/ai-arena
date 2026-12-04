@@ -3,6 +3,7 @@ import { DEFAULT_STEP_MS, FixedStepLoop, type ReplayData } from '@ai-arena/engin
 import { TankGame, type TankIntent, type TankSpectatorState } from '@ai-arena/game-tank'
 import { SnapshotBuffer } from '../render/SnapshotBuffer'
 import { BattleView } from './BattleView'
+import { MatchSummaryModal } from './MatchSummaryModal'
 import { Scoreboard } from './Scoreboard'
 import { ThoughtFeed, collectNewThoughts, type ThoughtEntry } from './ThoughtFeed'
 
@@ -11,11 +12,6 @@ export interface ReplayModalViewProps {
   onBack: () => void
 }
 
-/**
- * 任意刷新率（60/120/144/240Hz）零抖动确定性回放播放器：
- * 维护相邻两个物理帧 (prevSnap, currSnap)，在每一个显示器刷新帧上按 loop.getAlpha() 余数做子帧插值，
- * 彻底消除 60Hz 定步引擎在高刷屏上的拍频顿挫。
- */
 export function ReplayPlayer({ replay, onBack }: ReplayModalViewProps) {
   const [paused, setPaused] = useState(false)
   const [speed, setSpeed] = useState<1 | 2 | 4>(1)
@@ -25,6 +21,7 @@ export function ReplayPlayer({ replay, onBack }: ReplayModalViewProps) {
     scoreboard: TankSpectatorState['scoreboard']
   }>({ tick: 0, timeLeft: 0, scoreboard: [] })
   const [thoughts, setThoughts] = useState<ThoughtEntry[]>([])
+  const [showSummary, setShowSummary] = useState(false)
   const [restartToken, setRestartToken] = useState(0)
 
   const buffer = useMemo(() => new SnapshotBuffer(0), [])
@@ -40,6 +37,7 @@ export function ReplayPlayer({ replay, onBack }: ReplayModalViewProps) {
     cursor: number
     lastHudSyncMs: number
     lastThoughtMap: Map<string, string>
+    endedTriggered: boolean
   } | null>(null)
 
   useEffect(() => {
@@ -55,6 +53,7 @@ export function ReplayPlayer({ replay, onBack }: ReplayModalViewProps) {
       scoreboard: initSnap.scoreboard,
     })
     setThoughts([])
+    setShowSummary(false)
 
     simRef.current = {
       game,
@@ -65,12 +64,26 @@ export function ReplayPlayer({ replay, onBack }: ReplayModalViewProps) {
       cursor: 0,
       lastHudSyncMs: 0,
       lastThoughtMap: new Map(),
+      endedTriggered: false,
     }
   }, [replay, restartToken, buffer])
 
   const handleFrameTick = (deltaMs: number) => {
     const sim = simRef.current
-    if (!sim || controlRef.current.paused || sim.game.isOver()) return
+    if (!sim || controlRef.current.paused) return
+
+    if (sim.game.isOver()) {
+      if (!sim.endedTriggered) {
+        sim.endedTriggered = true
+        setHud({
+          tick: sim.currSnap.tick,
+          timeLeft: 0,
+          scoreboard: sim.currSnap.scoreboard,
+        })
+        setShowSummary(true)
+      }
+      return
+    }
 
     const steps = sim.loop.advance(deltaMs * controlRef.current.speed, (dt) => {
       if (sim.game.isOver()) return
@@ -82,7 +95,6 @@ export function ReplayPlayer({ replay, onBack }: ReplayModalViewProps) {
         sim.game.applyAction(rec.playerId, rec.action as TankIntent)
       }
       sim.currSnap = sim.game.spectatorState()
-      // 若同一次渲染帧追赶了多步，立即在每步消费掉可能产生的砖墙破坏增量
       if (buffer.terrain && sim.currSnap.terrainDelta) {
         for (const idx of sim.currSnap.terrainDelta.removedBricks) {
           buffer.terrain.bricks.delete(idx)
@@ -96,18 +108,22 @@ export function ReplayPlayer({ replay, onBack }: ReplayModalViewProps) {
       setThoughts((prev) => collectNewThoughts(sim.currSnap, sim.lastThoughtMap, prev))
     })
 
-    // 关键：即便当前高刷帧不足 16.67ms（steps === 0），依然用更新后的 getAlpha() 推进平滑插值！
-    buffer.setExactPair(sim.prevSnap, sim.currSnap, sim.game.isOver() ? 1 : sim.loop.getAlpha())
+    const isDone = sim.game.isOver()
+    buffer.setExactPair(sim.prevSnap, sim.currSnap, isDone ? 1 : sim.loop.getAlpha())
 
     if (steps > 0) {
       const now = performance.now()
-      if (now - sim.lastHudSyncMs >= 180 || sim.game.isOver()) {
+      if (isDone || now - sim.lastHudSyncMs >= 180) {
         sim.lastHudSyncMs = now
         setHud({
           tick: sim.currSnap.tick,
-          timeLeft: sim.currSnap.timeLeft,
+          timeLeft: isDone ? 0 : sim.currSnap.timeLeft,
           scoreboard: sim.currSnap.scoreboard,
         })
+        if (isDone && !sim.endedTriggered) {
+          sim.endedTriggered = true
+          setShowSummary(true)
+        }
       }
     }
   }
@@ -124,12 +140,12 @@ export function ReplayPlayer({ replay, onBack }: ReplayModalViewProps) {
 
   return (
     <div className="arena-layout">
-      <div className="stage-wrapper">
+      <div className="stage-wrapper" style={{ position: 'relative' }}>
         <div className="stage-hud-top">
           <div>
             <span className="status-pill status-playing">确定性回放模式</span>
             <strong>地图: {replay.config.mapId ?? 'mixed'}</strong> · 剩余{' '}
-            <strong>{hud.timeLeft}s</strong> · Tick #{hud.tick}
+            <strong>{hud.timeLeft.toFixed(1)}s</strong> · Tick #{hud.tick}
           </div>
           <div style={{ display: 'flex', gap: 8 }}>
             <button className="btn" onClick={() => setPaused((p) => !p)}>
@@ -150,6 +166,11 @@ export function ReplayPlayer({ replay, onBack }: ReplayModalViewProps) {
             <button className="btn btn-cyan" onClick={handleDownload}>
               导出 JSON
             </button>
+            {hud.timeLeft === 0 && !showSummary && (
+              <button className="btn btn-primary" onClick={() => setShowSummary(true)}>
+                战报总结
+              </button>
+            )}
             <button className="btn" onClick={onBack}>
               返回大厅
             </button>
@@ -157,6 +178,18 @@ export function ReplayPlayer({ replay, onBack }: ReplayModalViewProps) {
         </div>
 
         <BattleView buffer={buffer} onFrameTick={handleFrameTick} />
+
+        {showSummary && (
+          <MatchSummaryModal
+            roomId="回放复盘"
+            results={replay.results}
+            players={replay.players}
+            thoughts={thoughts}
+            canRematch={false}
+            onCloseOverlay={() => setShowSummary(false)}
+            onBackToLobby={onBack}
+          />
+        )}
 
         <div className="legend-bar">
           <span>一击必杀：炮弹命中即刻引爆</span>

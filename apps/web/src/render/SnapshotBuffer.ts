@@ -45,24 +45,30 @@ export interface SampledPair {
   prev: TankSpectatorState
   curr: TankSpectatorState
   alpha: number
+  /** 当公网突发粘包导致缓冲短暂见底时的平滑航位推算毫秒数（0 ~ 110ms） */
+  extrapolateMs: number
 }
 
 /**
- * 双模平滑插值缓冲器：
- * 1. 直播模式（Live 60Hz WS）：保留最近 24 帧，将播放头维持在最新帧后方约 62ms（~3.7 个物理帧余量），
- *    完全吸收 Windows 定时器与网络微抖动，永不触顶停顿；
- * 2. 本地回放模式（Direct Pair）：直接注入相邻两个物理步 (prev, curr) 与精确累加器余数 alpha，
- *    在 60Hz / 120Hz / 144Hz / 240Hz 任意高刷显示器上实现零拍频抖动的数学级平滑移动。
+ * 公网级自适应抗抖动插值缓冲器（Adaptive Jitter Buffer + Bounded Dead Reckoning）：
+ * 1. 自动测量 WebSocket 帧到达间隔与公网 TCP 抖动（jitterMs），动态伸缩缓冲深度（75ms ~ 240ms）；
+ * 2. 若遇跨境链路瞬时尖峰（>150ms）导致缓冲短暂见底，返回 extrapolateMs 驱动坦克/子弹按当前速度矢量平滑延续，绝不半空顿挫；
+ * 3. 对局结束调用 markGameOver() 时自动排空至最终帧（timeLeft = 0.0s）。
  */
 export class SnapshotBuffer {
   terrain: LiveTerrainBuffer | null = null
   private frames: TankSpectatorState[] = []
   private renderGameTimeMs = -1
   private directPair: SampledPair | null = null
-  private readonly interpDelayMs: number
 
-  constructor(interpDelayMs = 62) {
-    this.interpDelayMs = interpDelayMs
+  private lastArrivalWallMs = 0
+  private avgIntervalMs = 33.3
+  private jitterMs = 8
+  private matchEnded = false
+  private readonly baseDelayMs: number
+
+  constructor(baseDelayMs = 80) {
+    this.baseDelayMs = baseDelayMs
   }
 
   reset(): void {
@@ -70,6 +76,10 @@ export class SnapshotBuffer {
     this.frames = []
     this.renderGameTimeMs = -1
     this.directPair = null
+    this.lastArrivalWallMs = 0
+    this.avgIntervalMs = 33.3
+    this.jitterMs = 8
+    this.matchEnded = false
   }
 
   setWelcome(welcome: TankWelcomeState): void {
@@ -77,6 +87,15 @@ export class SnapshotBuffer {
     this.frames = []
     this.renderGameTimeMs = -1
     this.directPair = null
+    this.lastArrivalWallMs = 0
+    this.matchEnded = false
+  }
+
+  markGameOver(): void {
+    this.matchEnded = true
+    if (this.frames.length > 0) {
+      this.renderGameTimeMs = this.frames[this.frames.length - 1].gameTimeMs
+    }
   }
 
   pushSnapshot(snap: TankSpectatorState): void {
@@ -84,8 +103,20 @@ export class SnapshotBuffer {
     if (this.terrain && snap.terrainDelta) {
       applyTerrainDelta(this.terrain, snap.terrainDelta)
     }
+
+    const now = performance.now()
+    if (this.lastArrivalWallMs > 0) {
+      const interval = now - this.lastArrivalWallMs
+      if (interval > 2 && interval < 600) {
+        const deviation = Math.abs(interval - this.avgIntervalMs)
+        this.avgIntervalMs += (interval - this.avgIntervalMs) * 0.1
+        this.jitterMs += (deviation - this.jitterMs) * 0.15
+      }
+    }
+    this.lastArrivalWallMs = now
+
     this.frames.push(snap)
-    if (this.frames.length > 24) {
+    if (this.frames.length > 30) {
       this.frames.shift()
     }
   }
@@ -94,10 +125,9 @@ export class SnapshotBuffer {
   setExactPair(prev: TankSpectatorState, curr: TankSpectatorState, alpha: number): void {
     if (this.terrain && curr.terrainDelta) {
       applyTerrainDelta(this.terrain, curr.terrainDelta)
-      // 防止同一帧在多个高刷子帧上重复消费 delta（Set 删除幂等，但清空引用更快）
       curr.terrainDelta = undefined
     }
-    this.directPair = { prev, curr, alpha }
+    this.directPair = { prev, curr, alpha, extrapolateMs: 0 }
   }
 
   sample(deltaRealMs: number): SampledPair | null {
@@ -110,29 +140,48 @@ export class SnapshotBuffer {
     if (len === 1) {
       const only = this.frames[0]
       this.renderGameTimeMs = only.gameTimeMs
-      return { prev: only, curr: only, alpha: 1 }
+      return { prev: only, curr: only, alpha: 1, extrapolateMs: 0 }
     }
 
     const latest = this.frames[len - 1]
-    const targetTime = Math.max(0, latest.gameTimeMs - this.interpDelayMs)
+
+    if (this.matchEnded) {
+      this.renderGameTimeMs = latest.gameTimeMs
+      return { prev: latest, curr: latest, alpha: 1, extrapolateMs: 0 }
+    }
+
+    // 自适应缓冲延迟：本地低抖动保持 ~80ms，公网突发粘包时平滑扩展至 130~230ms
+    const dynamicDelay = Math.max(
+      this.baseDelayMs,
+      Math.min(240, this.avgIntervalMs * 1.9 + this.jitterMs * 2.6),
+    )
+    const targetTime = Math.max(0, latest.gameTimeMs - dynamicDelay)
 
     if (this.renderGameTimeMs < 0) {
       this.renderGameTimeMs = targetTime
     } else {
       const drift = targetTime - this.renderGameTimeMs
-      if (Math.abs(drift) > 250) {
+      if (Math.abs(drift) > 320) {
         this.renderGameTimeMs = targetTime
       } else {
-        const rateAdjust = Math.max(0.92, Math.min(1.08, 1 + drift * 0.0025))
+        const rateAdjust = Math.max(0.92, Math.min(1.08, 1 + drift * 0.0022))
         this.renderGameTimeMs += Math.min(deltaRealMs, 50) * rateAdjust
       }
     }
 
+    // 若遭遇公网大抖动尖峰使播放头短暂越过 latest，启用短时航位推算（最多 110ms）避免急停
+    if (this.renderGameTimeMs > latest.gameTimeMs) {
+      const overrun = Math.min(110, this.renderGameTimeMs - latest.gameTimeMs)
+      return {
+        prev: latest,
+        curr: latest,
+        alpha: 1,
+        extrapolateMs: overrun,
+      }
+    }
+
     const oldest = this.frames[0]
-    const clampedTime = Math.max(
-      oldest.gameTimeMs,
-      Math.min(latest.gameTimeMs, this.renderGameTimeMs),
-    )
+    const clampedTime = Math.max(oldest.gameTimeMs, this.renderGameTimeMs)
 
     let prev = oldest
     let curr = latest
@@ -147,7 +196,8 @@ export class SnapshotBuffer {
     }
 
     const span = curr.gameTimeMs - prev.gameTimeMs
-    const alpha = span > 0.001 ? Math.max(0, Math.min(1, (clampedTime - prev.gameTimeMs) / span)) : 1
-    return { prev, curr, alpha }
+    const alpha =
+      span > 0.001 ? Math.max(0, Math.min(1, (clampedTime - prev.gameTimeMs) / span)) : 1
+    return { prev, curr, alpha, extrapolateMs: 0 }
   }
 }

@@ -17,5 +17,6 @@ export const FASTIFY_REDACT_PATHS = [
   'req.headers.authorization',
   'req.body.apiKey',
   'req.body.modelConfig.apiKey',
+  'req.body.participants[*].modelConfig.apiKey',
   '*.apiKey',
 ]

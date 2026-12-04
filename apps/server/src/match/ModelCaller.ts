@@ -3,7 +3,12 @@ import Ajv, { type ValidateFunction } from 'ajv'
 import { fetch as undiciFetch, type Dispatcher } from 'undici'
 import type { JSONSchema } from '@ai-arena/engine-core'
 import { sanitizeLogMessage } from '../logger'
-import { SsrfBlockedError, buildChatCompletionsUrl, createSsrfSafeDispatcher } from './ssrf'
+import {
+  SsrfBlockedError,
+  buildChatCompletionsUrl,
+  buildOpenAiEndpointUrl,
+  createSsrfSafeDispatcher,
+} from './ssrf'
 
 export interface SecretModelConfig {
   baseUrl: string
@@ -198,6 +203,60 @@ export class ModelCaller {
       if (err instanceof Error && err.cause instanceof SsrfBlockedError) throw err.cause
       const msg = err instanceof Error ? err.message : String(err)
       throw new Error(sanitizeLogMessage(msg, [modelConfig.apiKey]))
+    }
+  }
+
+  /**
+   * 拉取 OpenAI 兼容网关的 `/models` 列表（带完整 SSRF 防护与大小限制）
+   */
+  async listModels(params: { baseUrl: string; apiKey: string }): Promise<string[]> {
+    const endpoint = buildOpenAiEndpointUrl(
+      params.baseUrl,
+      '/models',
+      this.opts.allowPrivateUrl,
+    )
+    try {
+      const res = await undiciFetch(endpoint, {
+        method: 'GET',
+        dispatcher: this.opts.allowPrivateUrl ? this.opts.customDispatcher : this.safeDispatcher,
+        headers: {
+          Authorization: `Bearer ${params.apiKey}`,
+          Accept: 'application/json',
+        },
+        redirect: 'error',
+        signal: AbortSignal.timeout(10000),
+      })
+
+      if (!res.ok) {
+        const errBody = await readBodyWithLimit(res, 1024).catch(() => '')
+        throw new Error(
+          `HTTP ${res.status}: ${sanitizeLogMessage(errBody.slice(0, 160), [params.apiKey])}`,
+        )
+      }
+
+      // 模型目录可能较大，上限放宽至 512KB
+      const text = await readBodyWithLimit(res, 512 * 1024)
+      const parsed = JSON.parse(text) as {
+        data?: Array<{ id?: string; name?: string }>
+        models?: Array<{ id?: string; model?: string; name?: string } | string>
+      }
+
+      const rawList = Array.isArray(parsed.data)
+        ? parsed.data.map((m) => m.id || m.name || '')
+        : Array.isArray(parsed.models)
+          ? parsed.models.map((m) =>
+              typeof m === 'string' ? m : m.id || m.model || m.name || '',
+            )
+          : []
+
+      const unique = [...new Set(rawList.map((s) => s.trim()).filter(Boolean))]
+      unique.sort((a, b) => a.localeCompare(b))
+      return unique.slice(0, 300)
+    } catch (err) {
+      if (err instanceof SsrfBlockedError) throw err
+      if (err instanceof Error && err.cause instanceof SsrfBlockedError) throw err.cause
+      const msg = err instanceof Error ? err.message : String(err)
+      throw new Error(sanitizeLogMessage(msg, [params.apiKey]))
     }
   }
 }

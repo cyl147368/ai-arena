@@ -31,7 +31,7 @@ export async function buildServer(opts: BuildServerOptions = {}): Promise<Server
   const config = loadConfig(opts.config)
 
   const app = Fastify({
-    bodyLimit: 16 * 1024,
+    bodyLimit: 64 * 1024,
     logger:
       opts.enableLogger === false
         ? false
@@ -87,6 +87,73 @@ export async function buildServer(opts: BuildServerOptions = {}): Promise<Server
   // 获取所有房间摘要（大厅列表）
   app.get('/api/rooms', async () => {
     return { rooms: roomManager.listRooms() }
+  })
+
+  // 拉取指定厂商端点的可用模型列表 (/v1/models)
+  app.post('/api/models/list', {
+    config: { rateLimit: { max: 20, timeWindow: '1 minute' } },
+    handler: async (req, reply) => {
+      const body = (req.body ?? {}) as Record<string, unknown>
+      const baseUrl = String(body.baseUrl ?? '').trim()
+      const apiKey = String(body.apiKey ?? '').trim()
+
+      if (!baseUrl || !apiKey) {
+        return reply.code(400).send({
+          error: 'INVALID_REQUEST',
+          message: '请先填写 Base URL 和 API Key',
+        })
+      }
+
+      try {
+        const models = await modelCaller.listModels({ baseUrl, apiKey })
+        return { ok: true, models }
+      } catch (err) {
+        if (err instanceof SsrfBlockedError) {
+          return reply.code(403).send({ error: 'SSRF_BLOCKED', message: err.message })
+        }
+        const safeMsg = sanitizeLogMessage(
+          err instanceof Error ? err.message : String(err),
+          [apiKey],
+        )
+        return reply.code(400).send({ error: 'MODEL_LIST_FAILED', message: safeMsg })
+      }
+    },
+  })
+
+  // 单人自由编排多辆模型坦克（无需匹配等待，直接开战）
+  app.post('/api/rooms/create-battle', {
+    config: { rateLimit: { max: 15, timeWindow: '1 minute' } },
+    handler: async (req, reply) => {
+      const body = (req.body ?? {}) as Record<string, any>
+      const rawParticipants = Array.isArray(body.participants) ? body.participants : []
+      const knownSecrets = rawParticipants
+        .map((p: any) => p?.modelConfig?.apiKey)
+        .filter((k: any): k is string => typeof k === 'string' && k.length > 0)
+
+      try {
+        const summary = roomManager.createCustomBattle({
+          participants: rawParticipants,
+          extraBots: typeof body.extraBots === 'number' ? body.extraBots : 0,
+          mapId: typeof body.mapId === 'string' ? body.mapId : 'mixed',
+          durationSeconds:
+            typeof body.durationSeconds === 'number' ? body.durationSeconds : 120,
+          intentMode: body.intentMode === 'immediate' ? 'immediate' : 'window',
+        })
+        return { ...summary, status: 'started' as const }
+      } catch (err: any) {
+        if (err instanceof SsrfBlockedError) {
+          return reply.code(403).send({ error: 'SSRF_BLOCKED', message: err.message })
+        }
+        if (err?.code === 'SERVER_BUSY') {
+          return reply.code(503).send({ error: 'SERVER_BUSY', message: err.message })
+        }
+        const safeMsg = sanitizeLogMessage(
+          err instanceof Error ? err.message : String(err),
+          knownSecrets,
+        )
+        return reply.code(400).send({ error: 'INVALID_REQUEST', message: safeMsg })
+      }
+    },
   })
 
   // 测试模型连通性

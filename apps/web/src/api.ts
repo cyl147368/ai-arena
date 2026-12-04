@@ -31,6 +31,24 @@ export interface JoinRequest {
   verifyOnJoin?: boolean
 }
 
+export interface CustomBattleParticipantInput {
+  playerName?: string
+  isBot?: boolean
+  modelConfig?: {
+    baseUrl: string
+    apiKey: string
+    model: string
+  }
+}
+
+export interface CreateCustomBattleRequest {
+  participants: CustomBattleParticipantInput[]
+  extraBots?: number
+  mapId?: string
+  durationSeconds?: number
+  intentMode?: 'window' | 'immediate'
+}
+
 async function requestJson<T>(url: string, init?: RequestInit): Promise<T> {
   const res = await fetch(url, {
     ...init,
@@ -49,6 +67,12 @@ async function requestJson<T>(url: string, init?: RequestInit): Promise<T> {
 export const api = {
   getRooms: () => requestJson<{ rooms: RoomSummary[] }>('/api/rooms'),
 
+  listModels: (cfg: { baseUrl: string; apiKey: string }) =>
+    requestJson<{ ok: boolean; models: string[] }>('/api/models/list', {
+      method: 'POST',
+      body: JSON.stringify(cfg),
+    }),
+
   testModel: (cfg: { baseUrl: string; apiKey: string; model: string }) =>
     requestJson<{ ok: boolean; latencyMs: number; sampleReply: string }>('/api/models/test', {
       method: 'POST',
@@ -62,6 +86,12 @@ export const api = {
       playerId: string
       message?: string
     }>('/api/rooms/join', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  createCustomBattle: (payload: CreateCustomBattleRequest) =>
+    requestJson<Omit<RoomSummary, 'status'> & { status: 'started' }>('/api/rooms/create-battle', {
       method: 'POST',
       body: JSON.stringify(payload),
     }),

@@ -109,6 +109,15 @@ describe('Server End-to-End Match Lifecycle, WS Spectate & Memory Key Purge', ()
   it('runs a live match with mock LLM + 3 Bots, streams WS snapshots, saves replay, and purges API keys', async () => {
     let llmCalls = 0
     mockLlmServer = http.createServer((req, res) => {
+      if (req.url === '/v1/models' && req.method === 'GET') {
+        res.writeHead(200, { 'Content-Type': 'application/json' })
+        res.end(
+          JSON.stringify({
+            data: [{ id: 'mock-gpt-fast' }, { id: 'mock-deepseek-tank' }],
+          }),
+        )
+        return
+      }
       if (req.url === '/v1/chat/completions' && req.method === 'POST') {
         llmCalls += 1
         res.writeHead(200, { 'Content-Type': 'application/json' })
@@ -150,28 +159,41 @@ describe('Server End-to-End Match Lifecycle, WS Spectate & Memory Key Purge', ()
     const serverAddr = bundle.app.server.address() as { port: number }
     const apiBase = `http://127.0.0.1:${serverAddr.port}`
 
-    // Join room with fillWithBots=true and short 10s duration ->Wait: let's test 10s minimum or RoomManager duration
+    // Verify /api/models/list fetches model catalog cleanly
+    const listRes = await fetch(`${apiBase}/api/models/list`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ baseUrl: mockBaseUrl, apiKey: 'sk-test-list-key' }),
+    })
+    expect(listRes.status).toBe(200)
+    const listBody = (await listRes.json()) as { ok: boolean; models: string[] }
+    expect(listBody.models).toEqual(['mock-deepseek-tank', 'mock-gpt-fast'])
+
+    // Verify /api/rooms/create-battle allows 1 person to pit multiple models without waiting
     const secretKey = 'sk-test-ephemeral-key-987654321'
-    const joinRes = await fetch(`${apiBase}/api/rooms/join`, {
+    const joinRes = await fetch(`${apiBase}/api/rooms/create-battle`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
-        playerName: 'MockCommander',
-        modelConfig: {
-          baseUrl: mockBaseUrl,
-          apiKey: secretKey,
-          model: 'mock-gpt',
-        },
+        participants: [
+          {
+            playerName: 'MockCommander',
+            modelConfig: { baseUrl: mockBaseUrl, apiKey: secretKey, model: 'mock-gpt-fast' },
+          },
+          {
+            playerName: 'MockChallenger',
+            modelConfig: { baseUrl: mockBaseUrl, apiKey: secretKey, model: 'mock-deepseek-tank' },
+          },
+        ],
+        extraBots: 2,
         mapId: 'open',
-        maxPlayers: 4,
-        durationSeconds: 10,
-        fillWithBots: true,
+        durationSeconds: 15,
       }),
     })
     expect(joinRes.status).toBe(200)
     const joinBody = (await joinRes.json()) as { status: string; roomId: string }
     expect(joinBody.status).toBe('started')
-    expect(bundle.roomManager.getSecretKeyCount(joinBody.roomId)).toBe(1)
+    expect(bundle.roomManager.getSecretKeyCount(joinBody.roomId)).toBe(2)
 
     // Connect spectator WebSocket and collect welcome + snapshot messages
     const messages: any[] = []
@@ -203,7 +225,7 @@ describe('Server End-to-End Match Lifecycle, WS Spectate & Memory Key Purge', ()
     const gameOverMsg = await new Promise<any>((resolve, reject) => {
       const existing = messages.find((m) => m.type === 'game_over')
       if (existing) return resolve(existing)
-      const timeout = setTimeout(() => reject(new Error('Timeout waiting for game_over')), 12000)
+      const timeout = setTimeout(() => reject(new Error('Timeout waiting for game_over')), 18000)
       ws.on('message', (raw) => {
         const msg = JSON.parse(raw.toString())
         if (msg.type === 'game_over') {
@@ -215,6 +237,7 @@ describe('Server End-to-End Match Lifecycle, WS Spectate & Memory Key Purge', ()
     ws.close()
 
     expect(gameOverMsg.results.length).toBe(4)
+    expect(Array.isArray(gameOverMsg.players)).toBe(true)
 
     // Crucial security assertion: secret API key MUST be purged from memory immediately on finish!
     expect(bundle.roomManager.getSecretKeyCount(joinBody.roomId)).toBe(0)

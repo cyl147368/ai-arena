@@ -1,6 +1,8 @@
 import { useEffect, useRef } from 'react'
 import { Application, Container, Graphics, Text } from 'pixi.js'
 import {
+  ARENA_BULLET_SPEED,
+  ARENA_TANK_SPEED,
   BLOCK_SIZE,
   BULLET_SIZE,
   ITEM_SIZE_MAP,
@@ -37,10 +39,8 @@ interface TankVisualNode {
   shield: Graphics
   label: Text
   color: TankColor
-  lastRawX: number
-  lastRawY: number
-  offsetX: number
-  offsetY: number
+  visX: number
+  visY: number
   visAngle: number
   initialized: boolean
 }
@@ -50,6 +50,24 @@ const DIR_ANGLE: Record<Direction, number> = {
   right: Math.PI / 2,
   down: Math.PI,
   left: -Math.PI / 2,
+}
+
+function projectByDir(
+  x: number,
+  y: number,
+  dir: Direction,
+  distPx: number,
+  maxX: number,
+  maxY: number,
+): [number, number] {
+  if (distPx <= 0) return [x, y]
+  let nx = x
+  let ny = y
+  if (dir === 'up') ny -= distPx
+  else if (dir === 'down') ny += distPx
+  else if (dir === 'left') nx -= distPx
+  else nx += distPx
+  return [Math.max(0, Math.min(maxX, nx)), Math.max(0, Math.min(maxY, ny))]
 }
 
 function shortestAngleDiff(from: number, to: number): number {
@@ -63,26 +81,21 @@ function lerpCoord(a: number, b: number, t: number): number {
   return a + (b - a) * t
 }
 
-/** 预构建单个坦克的双帧履带几何节点（朝上为 0 弧度基准，后续每帧仅改 GPU 矩阵旋转与平移，零顶点重建！） */
 function buildTankChassisFrame(color: TankColor, treadShift: number): Graphics {
   const g = new Graphics()
   const sz = TANK_SIZE * SCALE
   const half = sz / 2
   const palette = TANK_COLOR_PALETTE[color] ?? TANK_COLOR_PALETTE.yellow
 
-  // 左右履带底槽
   g.roundRect(-half + 1, -half + 1, 7, sz - 2, 2).fill(palette.dark)
   g.roundRect(half - 8, -half + 1, 7, sz - 2, 2).fill(palette.dark)
 
-  // 履带齿纹
   for (let ty = -half + 3 + treadShift; ty < half - 3; ty += 6) {
     g.rect(-half + 2, ty, 5, 2).fill(palette.light)
     g.rect(half - 7, ty, 5, 2).fill(palette.light)
   }
 
-  // 主装甲车体
   g.roundRect(-half + 7, -half + 4, sz - 14, sz - 8, 3).fill(palette.main)
-  // 炮塔座与高光炮管（指向上方 -Y）
   g.roundRect(-half + 10, -half + 10, sz - 20, sz - 20, 2).fill(palette.light)
   g.rect(-2.5, -half - 3, 5, half + 2).fill(palette.light)
 
@@ -116,6 +129,7 @@ export function BattleView({ buffer, onFrameTick }: BattleViewProps) {
     })
 
     const tankNodes = new Map<string, TankVisualNode>()
+    const bulletSmoothPos = new Map<number, { x: number; y: number }>()
 
     void initPromise.then(() => {
       if (disposed) {
@@ -143,7 +157,6 @@ export function BattleView({ buffer, onFrameTick }: BattleViewProps) {
       worldRoot.addChild(labelLayer)
       app.stage.addChild(worldRoot)
 
-      // 静态战术暗格线
       for (let c = 0; c <= 32; c += 1) {
         const x = c * BLOCK_SIZE * SCALE
         gridGraphics.moveTo(x, 0).lineTo(x, heightPx)
@@ -224,10 +237,8 @@ export function BattleView({ buffer, onFrameTick }: BattleViewProps) {
           shield,
           label,
           color,
-          lastRawX: 0,
-          lastRawY: 0,
-          offsetX: 0,
-          offsetY: 0,
+          visX: 0,
+          visY: 0,
           visAngle: 0,
           initialized: false,
         }
@@ -280,6 +291,7 @@ export function BattleView({ buffer, onFrameTick }: BattleViewProps) {
           renderedStaticTerrainRef = tBuf
           lastRiverPhase = -1
           seenExplosionIds.clear()
+          bulletSmoothPos.clear()
           for (const node of tankNodes.values()) {
             node.initialized = false
           }
@@ -333,16 +345,20 @@ export function BattleView({ buffer, onFrameTick }: BattleViewProps) {
 
         const sampled = activeBuf.sample(dtMs)
         if (!sampled) return
-        const { prev, curr, alpha } = sampled
+        const { prev, curr, alpha, extrapolateMs } = sampled
 
         const activeIds = new Set<string>()
         const treadAlt = Math.floor(animClockMs / 65) % 2 === 1
         const sz = TANK_SIZE * SCALE
         const half = sz / 2
-        const springDecay = Math.exp(-dtMs / 34)
-        const rotLerp = 1 - Math.exp(-dtMs / 24)
+        // 连续二阶平滑追踪系数：既消除拐角 8px 栅格吸附硬跳，也无缝吸收航位推算回归误差
+        const posBlend = 1 - Math.exp(-dtMs / 20)
+        const rotLerp = 1 - Math.exp(-dtMs / 22)
 
-        // 1. 更新持久化坦克 GPU 容器（零几何体重建 + 拐角弹簧平滑 + 车体顺滑转向）
+        const logicalFieldW = 32 * BLOCK_SIZE - TANK_SIZE
+        const logicalFieldH = 24 * BLOCK_SIZE - TANK_SIZE
+
+        // 1. 坦克平滑追踪与渲染
         for (const tank of curr.tanks) {
           activeIds.add(tank.id)
           const node = getOrCreateTankNode(tank.id, tank.name, tank.color)
@@ -355,36 +371,37 @@ export function BattleView({ buffer, onFrameTick }: BattleViewProps) {
           }
 
           const prevTank = prev.tanks.find((p) => p.id === tank.id && p.alive)
-          const rawX = (prevTank ? lerpCoord(prevTank.pos[0], tank.pos[0], alpha) : tank.pos[0]) * SCALE
-          const rawY = (prevTank ? lerpCoord(prevTank.pos[1], tank.pos[1], alpha) : tank.pos[1]) * SCALE
+          let lx = prevTank ? lerpCoord(prevTank.pos[0], tank.pos[0], alpha) : tank.pos[0]
+          let ly = prevTank ? lerpCoord(prevTank.pos[1], tank.pos[1], alpha) : tank.pos[1]
+
+          if (extrapolateMs > 0 && tank.moving) {
+            ;[lx, ly] = projectByDir(
+              lx,
+              ly,
+              tank.face,
+              extrapolateMs * ARENA_TANK_SPEED,
+              logicalFieldW,
+              logicalFieldH,
+            )
+          }
+
+          const targetX = lx * SCALE
+          const targetY = ly * SCALE
           const targetAngle = DIR_ANGLE[tank.face]
 
-          if (!node.initialized) {
-            node.lastRawX = rawX
-            node.lastRawY = rawY
-            node.offsetX = 0
-            node.offsetY = 0
+          if (!node.initialized || Math.hypot(targetX - node.visX, targetY - node.visY) > 64) {
+            node.visX = targetX
+            node.visY = targetY
             node.visAngle = targetAngle
             node.initialized = true
           } else {
-            // 若发生拐弯 8px 栅格吸附导致的侧向小幅跳变（2px~12px 屏幕像素），吸收进弹簧偏移平滑滑入通道
-            const jumpX = rawX - node.lastRawX
-            const jumpY = rawY - node.lastRawY
-            if (Math.abs(jumpX) > 2.2 && Math.abs(jumpX) <= 12 && tank.face !== 'left' && tank.face !== 'right') {
-              node.offsetX -= jumpX
-            }
-            if (Math.abs(jumpY) > 2.2 && Math.abs(jumpY) <= 12 && tank.face !== 'up' && tank.face !== 'down') {
-              node.offsetY -= jumpY
-            }
-            node.offsetX *= springDecay
-            node.offsetY *= springDecay
-            node.lastRawX = rawX
-            node.lastRawY = rawY
+            node.visX += (targetX - node.visX) * posBlend
+            node.visY += (targetY - node.visY) * posBlend
             node.visAngle += shortestAngleDiff(node.visAngle, targetAngle) * rotLerp
           }
 
-          const cx = rawX + node.offsetX + half
-          const cy = rawY + node.offsetY + half
+          const cx = node.visX + half
+          const cy = node.visY + half
 
           node.root.visible = true
           node.root.position.set(cx, cy)
@@ -414,11 +431,39 @@ export function BattleView({ buffer, onFrameTick }: BattleViewProps) {
           }
         }
 
-        // 2. 绘制高速炮弹（精确插值 + 尾焰）
+        // 2. 高速炮弹插值 + 航位推算 + 平滑过滤
+        const activeBulletIds = new Set<number>()
+        const bulletBlend = 1 - Math.exp(-dtMs / 12)
         for (const b of curr.bullets) {
+          activeBulletIds.add(b.id)
           const prevB = prev.bullets.find((pb) => pb.id === b.id)
-          const bx = (prevB ? lerpCoord(prevB.pos[0], b.pos[0], alpha) : b.pos[0]) * SCALE
-          const by = (prevB ? lerpCoord(prevB.pos[1], b.pos[1], alpha) : b.pos[1]) * SCALE
+          let lbx = prevB ? lerpCoord(prevB.pos[0], b.pos[0], alpha) : b.pos[0]
+          let lby = prevB ? lerpCoord(prevB.pos[1], b.pos[1], alpha) : b.pos[1]
+
+          if (extrapolateMs > 0) {
+            ;[lbx, lby] = projectByDir(
+              lbx,
+              lby,
+              b.dir,
+              extrapolateMs * ARENA_BULLET_SPEED,
+              32 * BLOCK_SIZE - BULLET_SIZE,
+              24 * BLOCK_SIZE - BULLET_SIZE,
+            )
+          }
+
+          const targetBx = lbx * SCALE
+          const targetBy = lby * SCALE
+          let bSmooth = bulletSmoothPos.get(b.id)
+          if (!bSmooth || Math.hypot(targetBx - bSmooth.x, targetBy - bSmooth.y) > 80) {
+            bSmooth = { x: targetBx, y: targetBy }
+            bulletSmoothPos.set(b.id, bSmooth)
+          } else {
+            bSmooth.x += (targetBx - bSmooth.x) * bulletBlend
+            bSmooth.y += (targetBy - bSmooth.y) * bulletBlend
+          }
+
+          const bx = bSmooth.x
+          const by = bSmooth.y
           const bSz = BULLET_SIZE * SCALE
 
           let trailX = bx
@@ -429,11 +474,19 @@ export function BattleView({ buffer, onFrameTick }: BattleViewProps) {
           else trailY += 7
 
           fxGraphics.roundRect(trailX, trailY, bSz, bSz, 2).fill({ color: '#ff6b35', alpha: 0.45 })
-          fxGraphics.roundRect(bx - 1, by - 1, bSz + 2, bSz + 2, 3).fill({ color: '#ff9f1c', alpha: 0.8 })
+          fxGraphics
+            .roundRect(bx - 1, by - 1, bSz + 2, bSz + 2, 3)
+            .fill({ color: '#ff9f1c', alpha: 0.8 })
           fxGraphics.roundRect(bx, by, bSz, bSz, 2).fill('#ffffff')
         }
 
-        // 3. 绘制爆炸与粒子
+        for (const bid of bulletSmoothPos.keys()) {
+          if (!activeBulletIds.has(bid)) {
+            bulletSmoothPos.delete(bid)
+          }
+        }
+
+        // 3. 爆炸与粒子
         for (const exp of curr.explosions) {
           const ex = exp.pos[0] * SCALE
           const ey = exp.pos[1] * SCALE
@@ -496,6 +549,7 @@ export function BattleView({ buffer, onFrameTick }: BattleViewProps) {
           node.label.destroy()
         }
         tankNodes.clear()
+        bulletSmoothPos.clear()
         try {
           app.destroy(true)
         } catch {

@@ -1,9 +1,10 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
 import type { GameResult, PlayerMeta, ReplayData } from '@ai-arena/engine-core'
 import type { TankSpectatorState, TankWelcomeState } from '@ai-arena/game-tank'
-import { api, buildSpectateWsUrl, type RoomSummary } from './api'
+import { api, buildSpectateWsUrl, type CreateCustomBattleRequest, type RoomSummary } from './api'
 import { BattleView } from './components/BattleView'
 import { JoinForm } from './components/JoinForm'
+import { MatchSummaryModal } from './components/MatchSummaryModal'
 import { ReplayPlayer } from './components/ReplayPlayer'
 import { Scoreboard } from './components/Scoreboard'
 import { ThoughtFeed, collectNewThoughts, type ThoughtEntry } from './components/ThoughtFeed'
@@ -18,9 +19,12 @@ export function App() {
   const [screen, setScreen] = useState<ScreenState>({ view: 'lobby' })
   const [rooms, setRooms] = useState<RoomSummary[]>([])
   const [demoLoading, setDemoLoading] = useState(false)
+  const [lastCustomBattle, setLastCustomBattle] = useState<CreateCustomBattleRequest | null>(null)
+  const [rematchBusy, setRematchBusy] = useState(false)
 
-  // Live spectate UI state (throttled so Canvas renders at 60/120fps without React re-render lag!)
+  // Live spectate UI state
   const [hasTerrain, setHasTerrain] = useState(false)
+  const [roomPlayers, setRoomPlayers] = useState<PlayerMeta[]>([])
   const [waitingInfo, setWaitingInfo] = useState<{
     players: PlayerMeta[]
     maxPlayers: number
@@ -32,12 +36,12 @@ export function App() {
   }>({ tick: 0, timeLeft: 0, scoreboard: [] })
   const [thoughts, setThoughts] = useState<ThoughtEntry[]>([])
   const [gameOverResults, setGameOverResults] = useState<GameResult[] | null>(null)
+  const [showSummaryModal, setShowSummaryModal] = useState(false)
   const [wsError, setWsError] = useState<string | null>(null)
 
-  const liveBuffer = useMemo(() => new SnapshotBuffer(62), [])
+  const liveBuffer = useMemo(() => new SnapshotBuffer(85), [])
   const fileInputRef = useRef<HTMLInputElement | null>(null)
 
-  // Poll lobby rooms when on lobby view
   useEffect(() => {
     if (screen.view !== 'lobby') return
     let active = true
@@ -57,22 +61,25 @@ export function App() {
     }
   }, [screen.view])
 
-  // Manage live WebSocket spectate session
   useEffect(() => {
     if (screen.view !== 'spectate') return
 
     liveBuffer.reset()
     setHasTerrain(false)
+    setRoomPlayers([])
     setWaitingInfo(null)
     setHud({ tick: 0, timeLeft: 0, scoreboard: [] })
     setThoughts([])
     setGameOverResults(null)
+    setShowSummaryModal(false)
     setWsError(null)
 
     const ws = new WebSocket(buildSpectateWsUrl(screen.roomId))
     const lastThoughtMap = new Map<string, string>()
     let lastHudUpdateAt = 0
     let lastTotalKills = -1
+    let latestScoreboard: TankSpectatorState['scoreboard'] = []
+    let latestTick = 0
 
     ws.onmessage = (ev) => {
       try {
@@ -81,20 +88,23 @@ export function App() {
           setWaitingInfo({ players: msg.players, maxPlayers: msg.maxPlayers })
         } else if (msg.type === 'welcome') {
           setWaitingInfo(null)
+          if (Array.isArray(msg.players)) {
+            setRoomPlayers(msg.players)
+          }
           liveBuffer.setWelcome(msg as TankWelcomeState)
           setHasTerrain(true)
         } else if (msg.type === 'snapshot') {
           const snap = msg as TankSpectatorState
-          // 1. 直接推入无锁插值缓冲器，驱动 PixiJS 丝滑帧动画，不触发 React 组件重绘
           liveBuffer.pushSnapshot(snap)
+          latestScoreboard = snap.scoreboard
+          latestTick = snap.tick
 
-          // 2. 仅当有模型输出新思考时才更新思考列表
           setThoughts((prev) => collectNewThoughts(snap, lastThoughtMap, prev))
 
-          // 3. 计分板与倒计时节流至 5Hz（或发生击杀瞬间立即刷新）
           const totalKills = snap.scoreboard.reduce((s, r) => s + r.kills, 0)
           const now = performance.now()
-          if (totalKills !== lastTotalKills || now - lastHudUpdateAt >= 200) {
+          // 当剩余时间为 0、发生击杀、或达到 200ms 节流间隔时立即同步 HUD（杜绝卡在 0.1s！）
+          if (snap.timeLeft <= 0 || totalKills !== lastTotalKills || now - lastHudUpdateAt >= 200) {
             lastTotalKills = totalKills
             lastHudUpdateAt = now
             setHud({
@@ -104,7 +114,18 @@ export function App() {
             })
           }
         } else if (msg.type === 'game_over') {
+          liveBuffer.markGameOver()
+          if (Array.isArray(msg.players) && msg.players.length > 0) {
+            setRoomPlayers(msg.players)
+          }
+          // 强制将倒计时精准归零并弹出战报总结大屏！
+          setHud((prev) => ({
+            tick: Math.max(prev.tick, latestTick),
+            timeLeft: 0,
+            scoreboard: latestScoreboard.length > 0 ? latestScoreboard : prev.scoreboard,
+          }))
           setGameOverResults(msg.results ?? [])
+          setShowSummaryModal(true)
         } else if (msg.type === 'error') {
           setWsError(msg.message ?? '观战连接异常')
         }
@@ -125,12 +146,26 @@ export function App() {
   const handleLaunchDemo = async () => {
     setDemoLoading(true)
     try {
-      const summary = await api.createDemoRoom('mixed', 4, 120)
+      setLastCustomBattle(null)
+      const summary = await api.createDemoRoom('mixed', 4, 90)
       setScreen({ view: 'spectate', roomId: summary.roomId })
     } catch (err) {
       alert(err instanceof Error ? err.message : '启动演示失败')
     } finally {
       setDemoLoading(false)
+    }
+  }
+
+  const handleRematch = async () => {
+    if (!lastCustomBattle) return
+    setRematchBusy(true)
+    try {
+      const res = await api.createCustomBattle(lastCustomBattle)
+      setScreen({ view: 'spectate', roomId: res.roomId })
+    } catch (err) {
+      alert(err instanceof Error ? err.message : '再来一局启动失败')
+    } finally {
+      setRematchBusy(false)
     }
   }
 
@@ -170,7 +205,7 @@ export function App() {
           <div>
             <h1>多模型实时坦克竞技场</h1>
             <div className="brand-sub">
-              一击必杀街机手感 · 60Hz 权威物理 + 平滑插值渲染 · 插件化多游戏引擎
+              一人多车自由擂台 · 自适应抗抖动插值 · 60Hz 权威确定性引擎
             </div>
           </div>
         </div>
@@ -204,9 +239,10 @@ export function App() {
       {screen.view === 'lobby' && (
         <main className="lobby-grid">
           <JoinForm
-            onJoinedRoom={(roomId, playerId) =>
+            onJoinedRoom={(roomId, playerId, customReq) => {
+              setLastCustomBattle(customReq ?? null)
               setScreen({ view: 'spectate', roomId, myPlayerId: playerId })
-            }
+            }}
           />
 
           <div className="panel">
@@ -264,7 +300,10 @@ export function App() {
                       {r.status !== 'finished' && (
                         <button
                           className="btn btn-primary"
-                          onClick={() => setScreen({ view: 'spectate', roomId: r.roomId })}
+                          onClick={() => {
+                            setLastCustomBattle(null)
+                            setScreen({ view: 'spectate', roomId: r.roomId })
+                          }}
                         >
                           进入观战
                         </button>
@@ -288,7 +327,7 @@ export function App() {
 
       {screen.view === 'spectate' && (
         <div className="arena-layout">
-          <div className="stage-wrapper">
+          <div className="stage-wrapper" style={{ position: 'relative' }}>
             <div className="stage-hud-top">
               <div>
                 <span
@@ -300,13 +339,13 @@ export function App() {
                         : 'status-playing'
                   }`}
                 >
-                  {gameOverResults ? '对局结束' : waitingInfo ? '等待开战' : '实时直播'}
+                  {gameOverResults ? '对局已完赛' : waitingInfo ? '等待开战' : '实时直播'}
                 </span>
                 <strong>房间 {screen.roomId}</strong>
                 {hasTerrain && (
                   <>
                     {' '}
-                    · 倒计时 <strong>{hud.timeLeft}s</strong> · Tick #{hud.tick}
+                    · 倒计时 <strong>{hud.timeLeft.toFixed(1)}s</strong> · Tick #{hud.tick}
                   </>
                 )}
               </div>
@@ -318,6 +357,14 @@ export function App() {
                     onClick={() => void api.startRoomNow(screen.roomId, true)}
                   >
                     用 Bot 补齐剩余位置并立即开局
+                  </button>
+                )}
+                {gameOverResults && !showSummaryModal && (
+                  <button
+                    className="btn btn-primary"
+                    onClick={() => setShowSummaryModal(true)}
+                  >
+                    🏆 查看战报总结
                   </button>
                 )}
                 {gameOverResults && (
@@ -350,6 +397,21 @@ export function App() {
               </div>
             ) : (
               <BattleView buffer={liveBuffer} />
+            )}
+
+            {gameOverResults && showSummaryModal && (
+              <MatchSummaryModal
+                roomId={screen.roomId}
+                results={gameOverResults}
+                players={roomPlayers}
+                thoughts={thoughts}
+                canRematch={Boolean(lastCustomBattle)}
+                rematchBusy={rematchBusy}
+                onRematch={handleRematch}
+                onWatchReplay={() => void handleOpenRoomReplay(screen.roomId)}
+                onCloseOverlay={() => setShowSummaryModal(false)}
+                onBackToLobby={() => setScreen({ view: 'lobby' })}
+              />
             )}
 
             <div className="legend-bar">

@@ -81,9 +81,13 @@ export function isBlockedIP(rawIp: string): boolean {
 }
 
 /**
- * 校验并标准化玩家提供的模型 baseUrl，返回拼接好 `/chat/completions` 的完整端点 URL
+ * 校验并标准化玩家提供的模型 baseUrl，返回拼接好目标子路径（如 `/chat/completions` 或 `/models`）的完整 URL
  */
-export function buildChatCompletionsUrl(baseUrl: string, allowPrivate = false): string {
+export function buildOpenAiEndpointUrl(
+  baseUrl: string,
+  subPath: '/chat/completions' | '/models',
+  allowPrivate = false,
+): string {
   let parsed: URL
   try {
     parsed = new URL(baseUrl.trim())
@@ -112,18 +116,25 @@ export function buildChatCompletionsUrl(baseUrl: string, allowPrivate = false): 
     }
   }
 
-  const cleanPath = parsed.pathname.replace(/\/+$/, '')
+  let cleanPath = parsed.pathname.replace(/\/+$/, '')
   if (cleanPath.endsWith('/chat/completions')) {
-    parsed.pathname = cleanPath
-  } else if (cleanPath === '') {
-    // 玩家只填裸域名（如 https://api.deepseek.com 或 https://sub2.liziai.cloud）时自动补全标准 /v1
-    parsed.pathname = '/v1/chat/completions'
+    cleanPath = cleanPath.slice(0, -'/chat/completions'.length)
+  } else if (cleanPath.endsWith('/models')) {
+    cleanPath = cleanPath.slice(0, -'/models'.length)
+  }
+
+  if (cleanPath === '') {
+    parsed.pathname = `/v1${subPath}`
   } else {
-    parsed.pathname = `${cleanPath}/chat/completions`
+    parsed.pathname = `${cleanPath}${subPath}`
   }
   parsed.search = ''
   parsed.hash = ''
   return parsed.toString()
+}
+
+export function buildChatCompletionsUrl(baseUrl: string, allowPrivate = false): string {
+  return buildOpenAiEndpointUrl(baseUrl, '/chat/completions', allowPrivate)
 }
 
 /**

@@ -54,6 +54,20 @@ interface RoomRecord {
 const BOT_NAMES = ['铁甲先锋', '幽灵猎手', '雷霆战车', '风暴哨兵', '赤色彗星', '零号机甲']
 const MAX_FINISHED_HISTORY = 25
 
+export interface CustomBattleParticipant {
+  playerName?: string
+  isBot?: boolean
+  modelConfig?: SecretModelConfig
+}
+
+export interface CreateCustomBattleParams {
+  participants: CustomBattleParticipant[]
+  extraBots?: number
+  gameId?: string
+  mapId?: string
+  durationSeconds?: number
+  intentMode?: IntentMode
+}
 export interface JoinRoomParams {
   playerName: string
   modelConfig: SecretModelConfig
@@ -210,6 +224,93 @@ export class RoomManager {
     }
   }
 
+  /** 单人自由编排多辆不同模型坦克（+ 可选 Bot），无需等待匹配，立即开局 */
+  createCustomBattle(params: CreateCustomBattleParams): RoomSummary {
+    const rawList = Array.isArray(params.participants) ? params.participants : []
+    const extraBots = Math.max(0, Math.min(7, params.extraBots ?? 0))
+    const totalCount = rawList.length + extraBots
+
+    if (totalCount < 2) {
+      throw new Error('自由编排至少需要 2 辆参战坦克（可添加多个模型或补充内置 Bot）')
+    }
+    if (totalCount > this.config.maxPlayersPerRoom) {
+      throw new Error(`单局最多支持 ${this.config.maxPlayersPerRoom} 辆坦克同场混战`)
+    }
+
+    // 先校验全部非 Bot 参与者的 URL 安全性
+    for (const item of rawList) {
+      if (!item.isBot) {
+        if (
+          !item.modelConfig?.baseUrl?.trim() ||
+          !item.modelConfig?.apiKey?.trim() ||
+          !item.modelConfig?.model?.trim()
+        ) {
+          throw new Error('每辆 AI 模型坦克均需填写完整的 Base URL、API Key 与模型名称')
+        }
+        buildChatCompletionsUrl(item.modelConfig.baseUrl, this.config.allowPrivateModelUrl)
+      }
+    }
+
+    const room = this.createRoomRecord({
+      roomId: `arena_${crypto.randomBytes(3).toString('hex')}`,
+      gameId: params.gameId ?? 'tank',
+      mapId: params.mapId ?? 'mixed',
+      maxPlayers: totalCount,
+      durationSeconds: Math.max(15, Math.min(600, params.durationSeconds ?? 120)),
+      intentMode: params.intentMode ?? 'window',
+    })
+
+    let botSerial = 0
+    rawList.forEach((item, idx) => {
+      if (item.isBot) {
+        const botId = `bot_${botSerial + 1}`
+        const botName =
+          item.playerName?.trim().slice(0, 24) ||
+          `${BOT_NAMES[botSerial % BOT_NAMES.length]} (Bot)`
+        room.players.push({
+          id: botId,
+          name: botName,
+          model: 'Built-in Tactical AI',
+          isBot: true,
+        })
+        botSerial += 1
+      } else {
+        const mc = item.modelConfig!
+        const pid = `p${idx + 1}`
+        const modelShort = mc.model.trim().slice(0, 48)
+        const pName =
+          item.playerName?.trim().slice(0, 24) ||
+          modelShort.split('/').pop()?.slice(0, 20) ||
+          `坦克_${pid}`
+        room.players.push({
+          id: pid,
+          name: pName,
+          model: modelShort,
+          isBot: false,
+        })
+        room.secretConfigs.set(pid, {
+          baseUrl: mc.baseUrl.trim(),
+          apiKey: mc.apiKey.trim(),
+          model: modelShort,
+        })
+      }
+    })
+
+    while (room.players.length < totalCount) {
+      const botId = `bot_${botSerial + 1}`
+      room.players.push({
+        id: botId,
+        name: `${BOT_NAMES[botSerial % BOT_NAMES.length]} (Bot)`,
+        model: 'Built-in Tactical AI',
+        isBot: true,
+      })
+      botSerial += 1
+    }
+
+    this.startRoom(room)
+    return this.toSummary(room)
+  }
+
   /** 一键创建纯内置 Bot 演示对局（零 API Key 即可体验观战） */
   createBotDemoRoom(opts?: {
     mapId?: string
@@ -312,6 +413,9 @@ export class RoomManager {
           type: 'game_over',
           roomId: room.roomId,
           results: room.results ?? [],
+          players: room.players,
+          durationSeconds: room.durationSeconds,
+          mapId: room.mapId,
         }),
       )
       return true

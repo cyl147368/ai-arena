@@ -26,7 +26,7 @@ export interface MatchRunnerOptions {
 }
 
 const MAX_CONSECUTIVE_FAILURES = 5
-const BROADCAST_EVERY_N_TICKS = 1 // 60Hz 全物理帧实时推送，配合前端缓冲实现零丢步丝滑插值
+const BROADCAST_EVERY_N_TICKS = 2 // 30Hz（每 33.3ms）兼顾公网抗 TCP 粘包拥塞与低延迟插值
 
 export class MatchRunner {
   private readonly loop = new FixedStepLoop(DEFAULT_STEP_MS)
@@ -127,13 +127,18 @@ export class MatchRunner {
       this.requestDecisionsForAll()
     }
 
+    if (game.isOver()) {
+      // 确保完赛瞬间必推最后一帧（timeLeft = 0），防止客户端停留在 0.1s
+      if (this.spectators.size > 0) {
+        this.broadcastRaw(JSON.stringify(game.spectatorState()))
+      }
+      this.finishMatch()
+      return
+    }
+
     if (tick % BROADCAST_EVERY_N_TICKS === 0 && this.spectators.size > 0) {
       const payload = JSON.stringify(game.spectatorState())
       this.broadcastRaw(payload)
-    }
-
-    if (game.isOver()) {
-      this.finishMatch()
     }
   }
 
@@ -208,6 +213,7 @@ export class MatchRunner {
     if (this.finished) return
     this.stop()
 
+    const finalState = this.opts.game.spectatorState()
     const results = this.opts.game.results()
     const replay: ReplayData = {
       version: 1,
@@ -223,6 +229,18 @@ export class MatchRunner {
       type: 'game_over',
       roomId: this.opts.roomId,
       results,
+      players: this.opts.players,
+      durationSeconds: this.opts.config.durationSeconds ?? 180,
+      mapId: this.opts.config.mapId ?? 'mixed',
+      finalThoughts: Array.isArray(finalState?.tanks)
+        ? finalState.tanks.map((t: any) => ({
+            id: t.id,
+            name: t.name,
+            model: t.model,
+            color: t.color,
+            thought: t.thought,
+          }))
+        : [],
     })
     this.broadcastRaw(overPayload)
     this.opts.onFinish(results, replay)
