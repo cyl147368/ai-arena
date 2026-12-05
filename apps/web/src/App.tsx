@@ -1,6 +1,6 @@
-import { useEffect, useMemo, useRef, useState } from 'react'
-import type { GameResult, PlayerMeta, ReplayData } from '@ai-arena/engine-core'
-import type { TankFastFrame, TankSpectatorState, TankWelcomeState } from '@ai-arena/game-tank'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import type { GameResult, PlayerMeta, ReplayActionRecord, ReplayData } from '@ai-arena/engine-core'
+import type { TankSpectatorState } from '@ai-arena/game-tank'
 import {
   api,
   buildSpectateWsUrl,
@@ -14,6 +14,7 @@ import { MatchSummaryModal } from './components/MatchSummaryModal'
 import { ReplayPlayer } from './components/ReplayPlayer'
 import { Scoreboard } from './components/Scoreboard'
 import { ThoughtFeed, collectNewThoughts, type ThoughtEntry } from './components/ThoughtFeed'
+import { LiveLockstepRunner, type LockstepWelcomePayload } from './render/LiveLockstepRunner'
 import { SnapshotBuffer } from './render/SnapshotBuffer'
 
 type ScreenState =
@@ -46,7 +47,10 @@ export function App() {
   const [showSummaryModal, setShowSummaryModal] = useState(false)
   const [wsError, setWsError] = useState<string | null>(null)
 
-  const liveBuffer = useMemo(() => new SnapshotBuffer(120), [])
+  const liveBuffer = useMemo(() => new SnapshotBuffer(0), [])
+  const lockstepRunner = useMemo(() => new LiveLockstepRunner(liveBuffer), [liveBuffer])
+  const lastHudSyncRef = useRef(0)
+  const lastThoughtSigRef = useRef<Map<string, string>>(new Map())
   const fileInputRef = useRef<HTMLInputElement | null>(null)
 
   useEffect(() => {
@@ -72,6 +76,10 @@ export function App() {
     if (screen.view !== 'spectate') return
 
     liveBuffer.reset()
+    lockstepRunner.reset()
+    lastThoughtSigRef.current = new Map()
+    lastHudSyncRef.current = 0
+
     setHasTerrain(false)
     setRoomPlayers([])
     setWaitingInfo(null)
@@ -82,11 +90,6 @@ export function App() {
     setWsError(null)
 
     const ws = new WebSocket(buildSpectateWsUrl(screen.roomId))
-    const lastThoughtMap = new Map<string, string>()
-    let lastHudUpdateAt = 0
-    let lastTotalKills = -1
-    let latestScoreboard: TankSpectatorState['scoreboard'] = []
-    let latestTick = 0
 
     ws.onmessage = (ev) => {
       try {
@@ -98,43 +101,36 @@ export function App() {
           if (Array.isArray(msg.players)) {
             setRoomPlayers(msg.players)
           }
-          liveBuffer.setWelcome(msg as TankWelcomeState & { players?: PlayerMeta[] })
+          const initSnap = lockstepRunner.initFromWelcome(msg as LockstepWelcomePayload)
           setHasTerrain(true)
-        } else if (msg.type === 'frame') {
-          // 30Hz 极简 215B 单包运动帧：直接进入无回弹插值缓冲器，零 React 状态操作！
-          liveBuffer.pushFastFrame(msg as TankFastFrame)
+          setHud({
+            tick: initSnap.tick,
+            timeLeft: initSnap.timeLeft,
+            scoreboard: initSnap.scoreboard,
+            tanks: initSnap.tanks,
+          })
+          setThoughts((prev) => collectNewThoughts(initSnap, lastThoughtSigRef.current, prev))
+        } else if (msg.type === 'action') {
+          // 接收服务端预约帧模型决策事件，注入本地同构确定性引擎
+          lockstepRunner.onRemoteAction({
+            tick: msg.tick,
+            playerId: msg.playerId,
+            action: msg.action,
+          } as ReplayActionRecord)
         } else if (msg.type === 'snapshot') {
           const snap = msg as TankSpectatorState
-          liveBuffer.pushSnapshot(snap)
-          latestScoreboard = snap.scoreboard
-          latestTick = snap.tick
-
-          setThoughts((prev) => collectNewThoughts(snap, lastThoughtMap, prev))
-
-          const totalKills = snap.scoreboard.reduce((s, r) => s + r.kills, 0)
-          const now = performance.now()
-          // 当剩余时间为 0、发生击杀、或达到 200ms 节流间隔时立即同步 HUD（杜绝卡在 0.1s！）
-          if (snap.timeLeft <= 0 || totalKills !== lastTotalKills || now - lastHudUpdateAt >= 200) {
-            lastTotalKills = totalKills
-            lastHudUpdateAt = now
-            setHud({
-              tick: snap.tick,
-              timeLeft: snap.timeLeft,
-              scoreboard: snap.scoreboard,
-              tanks: snap.tanks,
-            })
-          }
+          lockstepRunner.onServerSyncTick(snap.tick)
         } else if (msg.type === 'game_over') {
-          liveBuffer.markGameOver()
+          const finalSnap = lockstepRunner.markFinished()
           if (Array.isArray(msg.players) && msg.players.length > 0) {
             setRoomPlayers(msg.players)
           }
-          // 强制将倒计时精准归零并弹出战报总结大屏！
           setHud((prev) => ({
             ...prev,
-            tick: Math.max(prev.tick, latestTick),
+            tick: finalSnap ? Math.max(prev.tick, finalSnap.tick) : prev.tick,
             timeLeft: 0,
-            scoreboard: latestScoreboard.length > 0 ? latestScoreboard : prev.scoreboard,
+            scoreboard: finalSnap ? finalSnap.scoreboard : prev.scoreboard,
+            tanks: finalSnap ? finalSnap.tanks : prev.tanks,
           }))
           setGameOverResults(msg.results ?? [])
           setShowSummaryModal(true)
@@ -153,7 +149,29 @@ export function App() {
     return () => {
       ws.close()
     }
-  }, [screen, liveBuffer])
+  }, [screen, liveBuffer, lockstepRunner])
+
+  // 在显示器每一个 VSync 刷新帧（60/120/144/240Hz）本地丝滑推进确定性物理引擎！
+  const handleLiveFrameTick = useCallback(
+    (deltaMs: number) => {
+      const { stepped, currSnap } = lockstepRunner.stepFrame(deltaMs)
+      if (!stepped || !currSnap) return
+
+      setThoughts((prev) => collectNewThoughts(currSnap, lastThoughtSigRef.current, prev))
+
+      const now = performance.now()
+      if (currSnap.timeLeft <= 0 || now - lastHudSyncRef.current >= 180) {
+        lastHudSyncRef.current = now
+        setHud({
+          tick: currSnap.tick,
+          timeLeft: currSnap.timeLeft,
+          scoreboard: currSnap.scoreboard,
+          tanks: currSnap.tanks,
+        })
+      }
+    },
+    [lockstepRunner],
+  )
 
   const handleLaunchDemo = async () => {
     setDemoLoading(true)
@@ -226,7 +244,7 @@ export function App() {
           <div>
             <h1>多模型实时坦克竞技场</h1>
             <div className="brand-sub">
-              一人多车自由擂台 · 自适应抗抖动插值 · 60Hz 权威确定性引擎
+              一人多车自由擂台 · 前后端同构确定性帧同步 · 零网络卡顿 60/144fps
             </div>
           </div>
         </div>
@@ -369,7 +387,7 @@ export function App() {
                         : 'status-playing'
                   }`}
                 >
-                  {gameOverResults ? '对局已完赛' : waitingInfo ? '等待开战' : '实时直播'}
+                  {gameOverResults ? '对局已完赛' : waitingInfo ? '等待开战' : '同构帧同步直播'}
                 </span>
                 <strong>房间 {screen.roomId}</strong>
                 {hasTerrain && (
@@ -434,7 +452,7 @@ export function App() {
                 </p>
               </div>
             ) : (
-              <BattleView buffer={liveBuffer} />
+              <BattleView buffer={liveBuffer} onFrameTick={handleLiveFrameTick} />
             )}
 
             {gameOverResults && showSummaryModal && (

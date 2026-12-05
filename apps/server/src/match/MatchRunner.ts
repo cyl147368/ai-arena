@@ -26,13 +26,17 @@ export interface MatchRunnerOptions {
 }
 
 const MAX_CONSECUTIVE_FAILURES = 5
-const FAST_FRAME_EVERY_N_TICKS = 2 // 30Hz（~215B 极简单包运动帧，永不触发 TCP 分片）
-const HUD_EVERY_N_TICKS = 15 // 4Hz（计分板、思考日志与剩余时间更新）
+const IMMEDIATE_LEAD_TICKS = 18 // 预约 +300ms 后生效，确保公网客户端提前收到动作零回滚对齐
+const SYNC_HUD_EVERY_N_TICKS = 30 // 2Hz（每 500ms）下发一次轻量时钟校验与计分板备份
 
 export class MatchRunner {
   private readonly loop = new FixedStepLoop(DEFAULT_STEP_MS)
   private readonly spectators = new Set<WebSocket>()
   private readonly pendingIntents = new Map<string, Record<string, unknown>>()
+  private readonly scheduledByTick = new Map<
+    number,
+    Array<{ playerId: string; action: Record<string, unknown> }>
+  >()
   private readonly consecutiveFailures = new Map<string, number>()
   private readonly offlinePlayers = new Set<string>()
   private readonly inFlightPlayers = new Set<string>()
@@ -55,10 +59,8 @@ export class MatchRunner {
     this.opts.game.reset(this.opts.config, this.opts.players)
     this.lastWallTime = performance.now()
 
-    // 开局第 0 帧立即发起首个决策窗口请求
     this.requestDecisionsForAll()
 
-    // 使用 8ms 轮询间隔配合定步累加器，避开 Windows 默认 15.6ms 定时器量化导致的双帧跳变
     this.timer = setInterval(() => {
       const now = performance.now()
       const elapsed = now - this.lastWallTime
@@ -70,7 +72,6 @@ export class MatchRunner {
       })
     }, 8)
 
-    // 每 15 秒发送 WS Ping 心跳帧，防止公网 NAT / Nginx / 代理掐断长观战连接
     this.pingTimer = setInterval(() => {
       for (const ws of this.spectators) {
         if (ws.readyState === 1 && typeof ws.ping === 'function') {
@@ -98,10 +99,14 @@ export class MatchRunner {
 
   addSpectator(ws: WebSocket): void {
     this.spectators.add(ws)
+    // 下发确定性帧同步所需的完整种子配置 + 当前权威帧号 + 全部历史/预约动作日志
     const welcome = {
       ...this.opts.game.spectatorWelcome(),
       roomId: this.opts.roomId,
+      config: this.opts.config,
       players: this.opts.players,
+      currentTick: this.opts.game.getTick(),
+      actions: this.replayActions,
     }
     this.safeSend(ws, JSON.stringify(welcome))
     this.safeSend(ws, JSON.stringify(this.opts.game.spectatorState()))
@@ -129,17 +134,52 @@ export class MatchRunner {
     return out
   }
 
+  private scheduleActionAt(
+    execTick: number,
+    playerId: string,
+    action: Record<string, unknown>,
+  ): void {
+    let list = this.scheduledByTick.get(execTick)
+    if (!list) {
+      list = []
+      this.scheduledByTick.set(execTick, list)
+    }
+    list.push({ playerId, action })
+    this.replayActions.push({ tick: execTick, playerId, action })
+
+    // 立即将高层意图事件广播给所有客户端帧同步引擎（仅 ~120 字节！）
+    if (this.spectators.size > 0) {
+      this.broadcastRaw(
+        JSON.stringify({
+          type: 'action',
+          tick: execTick,
+          playerId,
+          action,
+        }),
+      )
+    }
+  }
+
   private stepOnce(dt: number): void {
     const { game } = this.opts
-    const events = game.step(dt)
+    game.step(dt)
     const tick = game.getTick()
 
-    // 固定决策窗口边界：统一结算上一窗口收集到的意图并发起新一轮请求
+    // 1. 执行预约在本帧生效的所有模型意图（服务端与前端帧同步引擎在完全相同的 tick 注入！）
+    const dueActions = this.scheduledByTick.get(tick)
+    if (dueActions) {
+      for (const item of dueActions) {
+        game.applyAction(item.playerId, item.action)
+      }
+      this.scheduledByTick.delete(tick)
+    }
+
+    // 2. 决策窗口边界调度
     if (tick % this.decisionTicks === 0 && !game.isOver()) {
       if (this.intentMode === 'window') {
+        const execTick = tick + IMMEDIATE_LEAD_TICKS
         for (const [playerId, intent] of this.pendingIntents.entries()) {
-          game.applyAction(playerId, intent)
-          this.replayActions.push({ tick, playerId, action: intent })
+          this.scheduleActionAt(execTick, playerId, intent)
         }
         this.pendingIntents.clear()
       }
@@ -148,27 +188,15 @@ export class MatchRunner {
 
     if (game.isOver()) {
       if (this.spectators.size > 0) {
-        if (game.spectatorFastFrame) {
-          this.broadcastRaw(JSON.stringify(game.spectatorFastFrame()))
-        }
         this.broadcastRaw(JSON.stringify(game.spectatorState()))
       }
       this.finishMatch()
       return
     }
 
-    if (this.spectators.size > 0) {
-      if (tick % FAST_FRAME_EVERY_N_TICKS === 0) {
-        const frameObj = game.spectatorFastFrame
-          ? game.spectatorFastFrame()
-          : game.spectatorState()
-        this.broadcastRaw(JSON.stringify(frameObj))
-      }
-
-      const hasKillEvent = events.some((e) => e.type === 'kill')
-      if (hasKillEvent || tick % HUD_EVERY_N_TICKS === 0) {
-        this.broadcastRaw(JSON.stringify(game.spectatorState()))
-      }
+    // 3. 低频（2Hz）发送一次时钟与计分板同步快照（公网每秒仅 2 个包，零拥塞！）
+    if (tick % SYNC_HUD_EVERY_N_TICKS === 0 && this.spectators.size > 0) {
+      this.broadcastRaw(JSON.stringify(game.spectatorState()))
     }
   }
 
@@ -179,7 +207,6 @@ export class MatchRunner {
     for (const player of this.opts.players) {
       if (player.isBot || this.offlinePlayers.has(player.id)) continue
       if (this.inFlightPlayers.has(player.id)) {
-        // 真实云端模型推理耗时可能跨越 2s 窗口（例如 2.5s~6s），此时坦克继续平滑执行上一条意图，不计为错误
         continue
       }
 
@@ -205,9 +232,8 @@ export class MatchRunner {
           this.offlinePlayers.delete(player.id)
 
           if (this.intentMode === 'immediate') {
-            const tick = this.opts.game.getTick()
-            this.opts.game.applyAction(player.id, action)
-            this.replayActions.push({ tick, playerId: player.id, action })
+            const execTick = this.opts.game.getTick() + IMMEDIATE_LEAD_TICKS
+            this.scheduleActionAt(execTick, player.id, action)
           } else {
             this.pendingIntents.set(player.id, action)
           }
@@ -231,7 +257,8 @@ export class MatchRunner {
 
     if (count >= MAX_CONSECUTIVE_FAILURES && !this.offlinePlayers.has(playerId)) {
       this.offlinePlayers.add(playerId)
-      this.opts.game.clearAction(playerId)
+      const execTick = this.opts.game.getTick() + IMMEDIATE_LEAD_TICKS
+      this.scheduleActionAt(execTick, playerId, {})
       this.opts.onLog?.(
         'warn',
         `[Room ${this.opts.roomId}] Player ${playerId} marked offline after ${count} consecutive failures`,
