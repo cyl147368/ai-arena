@@ -110,9 +110,64 @@ describe('Bullet continuous collision & Tank 8px turn alignment', () => {
     const outcome = updateBullets(bullets, map, explosions, 20, [], () => 1)
 
     expect(bullets.length).toBe(0)
-    expect(explosions.length).toBe(0) // 子弹互撞不产生爆炸
+    expect(explosions.length).toBe(1) // 空中对撞产生火花反馈，且不破坏后方砖块
     expect(outcome.removedBricks.length).toBe(0)
     expect(map.hasBrickInBlock(7, 2)).toBe(true)
+  })
+
+  it('does NOT allow a 0-tick newly spawned muzzle bullet to parry an incoming lethal hull hit', () => {
+    const lines = [
+      'TTTTTTTTTT',
+      'T........T',
+      'T........T',
+      'TTTTTTTTTT',
+    ]
+    const map = TerrainMap.fromLines(lines, [[1, 1]])
+    const targetTank = new Tank({
+      tankId: 2,
+      ownerId: 'p2',
+      name: 'Victim',
+      color: 'red',
+      direction: 'left',
+      x: 80,
+      y: 32,
+      hp: 1,
+    })
+
+    // Incoming bullet from p1 (already flying for 5 ticks, entering targetTank hull at x=80)
+    const incoming = new Bullet({
+      bulletId: 10,
+      ownerId: 'p1',
+      tankId: 1,
+      direction: 'right',
+      speed: 0.15,
+      power: 1,
+      x: 78.5,
+      y: 38,
+    })
+    incoming.ageTicks = 5
+
+    // Newly spawned bullet from p2 on this exact tick (ageTicks = 0) right at muzzle x=80
+    const muzzleNew = new Bullet({
+      bulletId: 11,
+      ownerId: 'p2',
+      tankId: 2,
+      direction: 'left',
+      speed: 0.15,
+      power: 1,
+      x: 80,
+      y: 38,
+    })
+    expect(muzzleNew.ageTicks).toBe(0)
+
+    const bullets = [incoming, muzzleNew]
+    const explosions: Explosion[] = []
+    const outcome = updateBullets(bullets, map, explosions, 16.67, [targetTank], () => 1)
+
+    expect(outcome.hits.length).toBe(1)
+    expect(outcome.hits[0].target.ownerId).toBe('p2')
+    expect(outcome.hits[0].blockedByHelmet).toBe(false)
+    expect(bullets.length).toBe(0) // Both incoming and invalid 0-tick bullet cleaned up
   })
 
   it('snaps tank position to 8px grid when turning perpendicularly', () => {

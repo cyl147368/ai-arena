@@ -122,6 +122,23 @@ export interface TankWelcomeState {
   }
 }
 
+export interface TankFastFrame {
+  type: 'frame'
+  tick: number
+  gameTimeMs: number
+  /** [id, x, y, face, alive(0|1), moving(0|1), helmetMs] */
+  tanks: Array<[string, number, number, Direction, 0 | 1, 0 | 1, number]>
+  /** [id, x, y, dir] */
+  bullets: Array<[number, number, number, Direction]>
+  /** [id, x, y, kind, shape] */
+  explosions: Array<[number, number, number, 'small' | 'big', ExplosionShape]>
+  terrainDelta?: {
+    version: number
+    removedBricks: number[]
+    removedSteels: number[]
+  }
+}
+
 export interface TankSpectatorState {
   type: 'snapshot'
   tick: number

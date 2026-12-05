@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
 import type { GameResult, PlayerMeta, ReplayData } from '@ai-arena/engine-core'
-import type { TankSpectatorState, TankWelcomeState } from '@ai-arena/game-tank'
+import type { TankFastFrame, TankSpectatorState, TankWelcomeState } from '@ai-arena/game-tank'
 import {
   api,
   buildSpectateWsUrl,
@@ -46,7 +46,7 @@ export function App() {
   const [showSummaryModal, setShowSummaryModal] = useState(false)
   const [wsError, setWsError] = useState<string | null>(null)
 
-  const liveBuffer = useMemo(() => new SnapshotBuffer(85), [])
+  const liveBuffer = useMemo(() => new SnapshotBuffer(120), [])
   const fileInputRef = useRef<HTMLInputElement | null>(null)
 
   useEffect(() => {
@@ -98,8 +98,11 @@ export function App() {
           if (Array.isArray(msg.players)) {
             setRoomPlayers(msg.players)
           }
-          liveBuffer.setWelcome(msg as TankWelcomeState)
+          liveBuffer.setWelcome(msg as TankWelcomeState & { players?: PlayerMeta[] })
           setHasTerrain(true)
+        } else if (msg.type === 'frame') {
+          // 30Hz 极简 215B 单包运动帧：直接进入无回弹插值缓冲器，零 React 状态操作！
+          liveBuffer.pushFastFrame(msg as TankFastFrame)
         } else if (msg.type === 'snapshot') {
           const snap = msg as TankSpectatorState
           liveBuffer.pushSnapshot(snap)
@@ -456,7 +459,7 @@ export function App() {
               <span>银钢：不可摧毁装甲墙</span>
               <span>蓝河：阻挡坦克 / 子弹可飞越</span>
               <span>绿林：潜伏隐蔽（2 格内才暴露）</span>
-              <span>青圈：1 秒短暂出生护盾</span>
+              <span>青金双圈：0.6 秒短暂出生护盾</span>
             </div>
           </div>
 

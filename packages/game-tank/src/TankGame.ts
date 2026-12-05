@@ -27,6 +27,7 @@ import { fireTank } from './systems/fire'
 import { applyTankInput } from './systems/movement'
 import type {
   Direction,
+  TankFastFrame,
   TankIntent,
   TankObservation,
   TankSpectatorState,
@@ -593,6 +594,62 @@ export class TankGame
     }
   }
 
+  private consumeTerrainDelta(): TankSpectatorState['terrainDelta'] {
+    if (this.deltaRemovedBricks.length === 0 && this.deltaRemovedSteels.length === 0) {
+      return undefined
+    }
+    const delta = {
+      version: this.map.version,
+      removedBricks: [...this.deltaRemovedBricks],
+      removedSteels: [...this.deltaRemovedSteels],
+    }
+    this.deltaRemovedBricks.length = 0
+    this.deltaRemovedSteels.length = 0
+    return delta
+  }
+
+  spectatorFastFrame(): TankFastFrame {
+    const tanks: TankFastFrame['tanks'] = []
+    for (const slot of this.slots.values()) {
+      tanks.push([
+        slot.meta.id,
+        Number(slot.tank.x.toFixed(1)),
+        Number(slot.tank.y.toFixed(1)),
+        slot.tank.direction,
+        slot.tank.alive ? 1 : 0,
+        slot.tank.moving ? 1 : 0,
+        Math.round(slot.tank.helmetDuration),
+      ])
+    }
+
+    const bullets: TankFastFrame['bullets'] = this.bullets.map((b) => [
+      b.bulletId,
+      Number(b.x.toFixed(1)),
+      Number(b.y.toFixed(1)),
+      b.direction,
+    ])
+
+    const explosions: TankFastFrame['explosions'] = this.explosions.map((e) => [
+      e.id,
+      Math.round(e.cx),
+      Math.round(e.cy),
+      e.kind,
+      e.shape(),
+    ])
+
+    const terrainDelta = this.consumeTerrainDelta()
+
+    return {
+      type: 'frame',
+      tick: this.tick,
+      gameTimeMs: Number(this.elapsedMs.toFixed(1)),
+      tanks,
+      bullets,
+      explosions,
+      ...(terrainDelta ? { terrainDelta } : {}),
+    }
+  }
+
   spectatorState(): TankSpectatorState {
     const tanks = [...this.slots.values()].map((slot) => ({
       id: slot.meta.id,
@@ -650,16 +707,7 @@ export class TankGame
       score: slot.kills * ARENA_KILL_SCORE,
     }))
 
-    let terrainDelta: TankSpectatorState['terrainDelta']
-    if (this.deltaRemovedBricks.length > 0 || this.deltaRemovedSteels.length > 0) {
-      terrainDelta = {
-        version: this.map.version,
-        removedBricks: [...this.deltaRemovedBricks],
-        removedSteels: [...this.deltaRemovedSteels],
-      }
-      this.deltaRemovedBricks.length = 0
-      this.deltaRemovedSteels.length = 0
-    }
+    const terrainDelta = this.consumeTerrainDelta()
 
     return {
       type: 'snapshot',

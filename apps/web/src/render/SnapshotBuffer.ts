@@ -1,4 +1,13 @@
-import type { TankSpectatorState, TankWelcomeState } from '@ai-arena/game-tank'
+import {
+  TANK_COLORS,
+  type Direction,
+  type ExplosionShape,
+  type TankColor,
+  type TankFastFrame,
+  type TankSpectatorState,
+  type TankWelcomeState,
+} from '@ai-arena/game-tank'
+import type { PlayerMeta } from '@ai-arena/engine-core'
 
 export interface LiveTerrainBuffer {
   widthBlocks: number
@@ -41,54 +50,89 @@ export function applyTerrainDelta(
   return false
 }
 
+export interface RenderTankState {
+  id: string
+  name: string
+  color: TankColor
+  x: number
+  y: number
+  face: Direction
+  alive: boolean
+  moving: boolean
+  helmetMs: number
+}
+
+export interface RenderBulletState {
+  id: number
+  x: number
+  y: number
+  dir: Direction
+}
+
+export interface RenderExplosionState {
+  id: number
+  x: number
+  y: number
+  kind: 'small' | 'big'
+  shape: ExplosionShape
+}
+
+export interface RenderFrame {
+  tick: number
+  gameTimeMs: number
+  tanks: RenderTankState[]
+  bullets: RenderBulletState[]
+  explosions: RenderExplosionState[]
+}
+
 export interface SampledPair {
-  prev: TankSpectatorState
-  curr: TankSpectatorState
+  prev: RenderFrame
+  curr: RenderFrame
   alpha: number
-  /** 当公网突发粘包导致缓冲短暂见底时的平滑航位推算毫秒数（0 ~ 110ms） */
-  extrapolateMs: number
 }
 
 /**
- * 公网级自适应抗抖动插值缓冲器（Adaptive Jitter Buffer + Bounded Dead Reckoning）：
- * 1. 自动测量 WebSocket 帧到达间隔与公网 TCP 抖动（jitterMs），动态伸缩缓冲深度（75ms ~ 240ms）；
- * 2. 若遇跨境链路瞬时尖峰（>150ms）导致缓冲短暂见底，返回 extrapolateMs 驱动坦克/子弹按当前速度矢量平滑延续，绝不半空顿挫；
- * 3. 对局结束调用 markGameOver() 时自动排空至最终帧（timeLeft = 0.0s）。
+ * 严格单调无回弹插值缓冲器（Zero-Snap Monotonic Jitter Buffer）：
+ * 1. 杜绝任何猜测性穿墙推算与时间倒流（播放头 renderGameTimeMs 严格单调递增，0 橡皮筋跳帧）；
+ * 2. 默认维持 ~120ms（约 3.6 个 30Hz 单包帧）权威余量；
+ * 3. 当公网偶发抖动使余量低于 60ms 时柔和线性减速缓冲，余量高于 200ms 时 1.22x 平滑追帧，永不硬切跳变。
  */
 export class SnapshotBuffer {
   terrain: LiveTerrainBuffer | null = null
-  private frames: TankSpectatorState[] = []
+  private frames: RenderFrame[] = []
+  private tankMeta = new Map<string, { name: string; color: TankColor }>()
   private renderGameTimeMs = -1
   private directPair: SampledPair | null = null
-
-  private lastArrivalWallMs = 0
-  private avgIntervalMs = 33.3
-  private jitterMs = 8
   private matchEnded = false
-  private readonly baseDelayMs: number
+  private readonly targetReserveMs: number
 
-  constructor(baseDelayMs = 80) {
-    this.baseDelayMs = baseDelayMs
+  constructor(targetReserveMs = 120) {
+    this.targetReserveMs = targetReserveMs
   }
 
   reset(): void {
     this.terrain = null
     this.frames = []
+    this.tankMeta.clear()
     this.renderGameTimeMs = -1
     this.directPair = null
-    this.lastArrivalWallMs = 0
-    this.avgIntervalMs = 33.3
-    this.jitterMs = 8
     this.matchEnded = false
   }
 
-  setWelcome(welcome: TankWelcomeState): void {
+  setWelcome(welcome: TankWelcomeState & { players?: PlayerMeta[] }): void {
     this.terrain = createTerrainBuffer(welcome)
     this.frames = []
     this.renderGameTimeMs = -1
     this.directPair = null
-    this.lastArrivalWallMs = 0
     this.matchEnded = false
+    if (Array.isArray(welcome.players)) {
+      welcome.players.forEach((p, idx) => {
+        this.tankMeta.set(p.id, {
+          name: p.name,
+          color: TANK_COLORS[idx % TANK_COLORS.length],
+        })
+      })
+    }
   }
 
   markGameOver(): void {
@@ -98,36 +142,121 @@ export class SnapshotBuffer {
     }
   }
 
+  private toRenderFrameFromFull(snap: TankSpectatorState): RenderFrame {
+    for (const t of snap.tanks) {
+      this.tankMeta.set(t.id, { name: t.name, color: t.color })
+    }
+    return {
+      tick: snap.tick,
+      gameTimeMs: snap.gameTimeMs,
+      tanks: snap.tanks.map((t) => ({
+        id: t.id,
+        name: t.name,
+        color: t.color,
+        x: t.pos[0],
+        y: t.pos[1],
+        face: t.face,
+        alive: t.alive,
+        moving: t.moving,
+        helmetMs: t.helmetMs,
+      })),
+      bullets: snap.bullets.map((b) => ({
+        id: b.id,
+        x: b.pos[0],
+        y: b.pos[1],
+        dir: b.dir,
+      })),
+      explosions: snap.explosions.map((e) => ({
+        id: e.id,
+        x: e.pos[0],
+        y: e.pos[1],
+        kind: e.kind,
+        shape: e.shape,
+      })),
+    }
+  }
+
+  private appendOrderedFrame(rf: RenderFrame): void {
+    const len = this.frames.length
+    if (len > 0) {
+      const last = this.frames[len - 1]
+      if (rf.tick < last.tick) return
+      if (rf.tick === last.tick) {
+        this.frames[len - 1] = rf
+        return
+      }
+    }
+    this.frames.push(rf)
+    if (this.frames.length > 45) {
+      this.frames.shift()
+    }
+  }
+
+  /** 接收 30Hz 215B 极简运动帧 */
+  pushFastFrame(fast: TankFastFrame): void {
+    this.directPair = null
+    if (this.terrain && fast.terrainDelta) {
+      applyTerrainDelta(this.terrain, fast.terrainDelta)
+    }
+    const tanks: RenderTankState[] = fast.tanks.map((tuple, idx) => {
+      const [id, x, y, face, aliveNum, movingNum, helmetMs] = tuple
+      const meta = this.tankMeta.get(id)
+      return {
+        id,
+        name: meta?.name ?? id,
+        color: meta?.color ?? TANK_COLORS[idx % TANK_COLORS.length],
+        x,
+        y,
+        face,
+        alive: aliveNum === 1,
+        moving: movingNum === 1,
+        helmetMs,
+      }
+    })
+    const bullets: RenderBulletState[] = fast.bullets.map(([id, x, y, dir]) => ({
+      id,
+      x,
+      y,
+      dir,
+    }))
+    const explosions: RenderExplosionState[] = fast.explosions.map(
+      ([id, x, y, kind, shape]) => ({
+        id,
+        x,
+        y,
+        kind,
+        shape,
+      }),
+    )
+    this.appendOrderedFrame({
+      tick: fast.tick,
+      gameTimeMs: fast.gameTimeMs,
+      tanks,
+      bullets,
+      explosions,
+    })
+  }
+
+  /** 接收 4Hz HUD 全量帧（同步更新名字配色，若携带更新 tick 也并入帧队列） */
   pushSnapshot(snap: TankSpectatorState): void {
     this.directPair = null
     if (this.terrain && snap.terrainDelta) {
       applyTerrainDelta(this.terrain, snap.terrainDelta)
     }
-
-    const now = performance.now()
-    if (this.lastArrivalWallMs > 0) {
-      const interval = now - this.lastArrivalWallMs
-      if (interval > 2 && interval < 600) {
-        const deviation = Math.abs(interval - this.avgIntervalMs)
-        this.avgIntervalMs += (interval - this.avgIntervalMs) * 0.1
-        this.jitterMs += (deviation - this.jitterMs) * 0.15
-      }
-    }
-    this.lastArrivalWallMs = now
-
-    this.frames.push(snap)
-    if (this.frames.length > 30) {
-      this.frames.shift()
-    }
+    this.appendOrderedFrame(this.toRenderFrameFromFull(snap))
   }
 
-  /** 回放专用：注入相邻两物理帧及累加器子帧插值比例 alpha ∈ [0, 1) */
+  /** 回放专用：直接注入相邻两物理帧与精确子帧余数 alpha */
   setExactPair(prev: TankSpectatorState, curr: TankSpectatorState, alpha: number): void {
     if (this.terrain && curr.terrainDelta) {
       applyTerrainDelta(this.terrain, curr.terrainDelta)
       curr.terrainDelta = undefined
     }
-    this.directPair = { prev, curr, alpha, extrapolateMs: 0 }
+    this.directPair = {
+      prev: this.toRenderFrameFromFull(prev),
+      curr: this.toRenderFrameFromFull(curr),
+      alpha,
+    }
   }
 
   sample(deltaRealMs: number): SampledPair | null {
@@ -139,49 +268,50 @@ export class SnapshotBuffer {
     if (len === 0) return null
     if (len === 1) {
       const only = this.frames[0]
-      this.renderGameTimeMs = only.gameTimeMs
-      return { prev: only, curr: only, alpha: 1, extrapolateMs: 0 }
+      return { prev: only, curr: only, alpha: 1 }
     }
 
+    const oldest = this.frames[0]
     const latest = this.frames[len - 1]
 
     if (this.matchEnded) {
       this.renderGameTimeMs = latest.gameTimeMs
-      return { prev: latest, curr: latest, alpha: 1, extrapolateMs: 0 }
+      return { prev: latest, curr: latest, alpha: 1 }
     }
-
-    // 自适应缓冲延迟：本地低抖动保持 ~80ms，公网突发粘包时平滑扩展至 130~230ms
-    const dynamicDelay = Math.max(
-      this.baseDelayMs,
-      Math.min(240, this.avgIntervalMs * 1.9 + this.jitterMs * 2.6),
-    )
-    const targetTime = Math.max(0, latest.gameTimeMs - dynamicDelay)
 
     if (this.renderGameTimeMs < 0) {
-      this.renderGameTimeMs = targetTime
+      // 等攒够至少约 2 帧再起播，避免开局第一帧就触底
+      if (latest.gameTimeMs - oldest.gameTimeMs < 30) {
+        return { prev: oldest, curr: oldest, alpha: 0 }
+      }
+      this.renderGameTimeMs = Math.max(oldest.gameTimeMs, latest.gameTimeMs - this.targetReserveMs)
     } else {
-      const drift = targetTime - this.renderGameTimeMs
-      if (Math.abs(drift) > 320) {
-        this.renderGameTimeMs = targetTime
+      const reserveMs = latest.gameTimeMs - this.renderGameTimeMs
+      const dt = Math.min(deltaRealMs, 50)
+
+      if (reserveMs > 1500) {
+        // 仅在切后台超过 1.5 秒积压过多帧时才对齐到最新窗口
+        this.renderGameTimeMs = latest.gameTimeMs - this.targetReserveMs
       } else {
-        const rateAdjust = Math.max(0.92, Math.min(1.08, 1 + drift * 0.0022))
-        this.renderGameTimeMs += Math.min(deltaRealMs, 50) * rateAdjust
+        let rate = 1.0
+        if (reserveMs < 60) {
+          // 缓冲余量偏低时柔和降速等待后续包到达，绝不硬撞停或猜位置回拉
+          rate = Math.max(0.2, (Math.max(0, reserveMs) / 60) * 0.92)
+        } else if (reserveMs > 200) {
+          // 粘包突发到达后以 1.22x 顺滑消化积压，绝不瞬移跳帧
+          rate = 1.22
+        } else {
+          // 正常区间微幅调速锁定 120ms 黄金水位
+          rate = 1 + (reserveMs - this.targetReserveMs) * 0.0015
+        }
+        this.renderGameTimeMs = Math.min(latest.gameTimeMs, this.renderGameTimeMs + dt * rate)
       }
     }
 
-    // 若遭遇公网大抖动尖峰使播放头短暂越过 latest，启用短时航位推算（最多 110ms）避免急停
-    if (this.renderGameTimeMs > latest.gameTimeMs) {
-      const overrun = Math.min(110, this.renderGameTimeMs - latest.gameTimeMs)
-      return {
-        prev: latest,
-        curr: latest,
-        alpha: 1,
-        extrapolateMs: overrun,
-      }
-    }
-
-    const oldest = this.frames[0]
-    const clampedTime = Math.max(oldest.gameTimeMs, this.renderGameTimeMs)
+    const clampedTime = Math.max(
+      oldest.gameTimeMs,
+      Math.min(latest.gameTimeMs, this.renderGameTimeMs),
+    )
 
     let prev = oldest
     let curr = latest
@@ -198,6 +328,6 @@ export class SnapshotBuffer {
     const span = curr.gameTimeMs - prev.gameTimeMs
     const alpha =
       span > 0.001 ? Math.max(0, Math.min(1, (clampedTime - prev.gameTimeMs) / span)) : 1
-    return { prev, curr, alpha, extrapolateMs: 0 }
+    return { prev, curr, alpha }
   }
 }

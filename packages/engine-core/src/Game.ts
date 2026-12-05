@@ -35,8 +35,11 @@ export interface Game<
   /** 观众首次连入时下发的完整静态/初始状态（如完整地图） */
   spectatorWelcome(): TWelcomeState
 
-  /** 观战广播快照（含全图实体、思考气泡、增量地形变化） */
+  /** 观战广播快照（含计分板、思考气泡、计划状态） */
   spectatorState(): TSpectatorState
+
+  /** 可选高频极简物理帧（仅含实体坐标/朝向/爆炸，单包 <300B 防公网 TCP 分片卡顿） */
+  spectatorFastFrame?(): unknown
 
   /** 当前物理帧号 */
   getTick(): number

@@ -28,6 +28,8 @@ export default class Bullet {
   y: number
   lastX: number
   lastY: number
+  /** 子弹已存活的物理帧数（0 表示本帧刚出膛，不可无伤抵消已贴脸的敌方炮弹） */
+  ageTicks = 0
   dead = false
 
   constructor(init: BulletInit) {

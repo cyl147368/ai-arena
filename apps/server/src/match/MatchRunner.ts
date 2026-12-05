@@ -26,7 +26,8 @@ export interface MatchRunnerOptions {
 }
 
 const MAX_CONSECUTIVE_FAILURES = 5
-const BROADCAST_EVERY_N_TICKS = 2 // 30Hz（每 33.3ms）兼顾公网抗 TCP 粘包拥塞与低延迟插值
+const FAST_FRAME_EVERY_N_TICKS = 2 // 30Hz（~215B 极简单包运动帧，永不触发 TCP 分片）
+const HUD_EVERY_N_TICKS = 15 // 4Hz（计分板、思考日志与剩余时间更新）
 
 export class MatchRunner {
   private readonly loop = new FixedStepLoop(DEFAULT_STEP_MS)
@@ -130,7 +131,7 @@ export class MatchRunner {
 
   private stepOnce(dt: number): void {
     const { game } = this.opts
-    game.step(dt)
+    const events = game.step(dt)
     const tick = game.getTick()
 
     // 固定决策窗口边界：统一结算上一窗口收集到的意图并发起新一轮请求
@@ -146,17 +147,28 @@ export class MatchRunner {
     }
 
     if (game.isOver()) {
-      // 确保完赛瞬间必推最后一帧（timeLeft = 0），防止客户端停留在 0.1s
       if (this.spectators.size > 0) {
+        if (game.spectatorFastFrame) {
+          this.broadcastRaw(JSON.stringify(game.spectatorFastFrame()))
+        }
         this.broadcastRaw(JSON.stringify(game.spectatorState()))
       }
       this.finishMatch()
       return
     }
 
-    if (tick % BROADCAST_EVERY_N_TICKS === 0 && this.spectators.size > 0) {
-      const payload = JSON.stringify(game.spectatorState())
-      this.broadcastRaw(payload)
+    if (this.spectators.size > 0) {
+      if (tick % FAST_FRAME_EVERY_N_TICKS === 0) {
+        const frameObj = game.spectatorFastFrame
+          ? game.spectatorFastFrame()
+          : game.spectatorState()
+        this.broadcastRaw(JSON.stringify(frameObj))
+      }
+
+      const hasKillEvent = events.some((e) => e.type === 'kill')
+      if (hasKillEvent || tick % HUD_EVERY_N_TICKS === 0) {
+        this.broadcastRaw(JSON.stringify(game.spectatorState()))
+      }
     }
   }
 

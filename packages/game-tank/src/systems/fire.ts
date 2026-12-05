@@ -9,11 +9,11 @@ export function bulletStartPosition(tank: Tank): Point {
     case 'up':
       return { x: tank.x + 6, y: tank.y }
     case 'down':
-      return { x: tank.x + 6, y: tank.y + 13 }
+      return { x: tank.x + 6, y: tank.y + 12 }
     case 'left':
       return { x: tank.x, y: tank.y + 6 }
     case 'right':
-      return { x: tank.x + 13, y: tank.y + 6 }
+      return { x: tank.x + 12, y: tank.y + 6 }
   }
 }
 

@@ -1,8 +1,6 @@
 import { useEffect, useRef } from 'react'
 import { Application, Container, Graphics, Text } from 'pixi.js'
 import {
-  ARENA_BULLET_SPEED,
-  ARENA_TANK_SPEED,
   BLOCK_SIZE,
   BULLET_SIZE,
   ITEM_SIZE_MAP,
@@ -39,8 +37,10 @@ interface TankVisualNode {
   shield: Graphics
   label: Text
   color: TankColor
-  visX: number
-  visY: number
+  lastRawX: number
+  lastRawY: number
+  cornerOffsetX: number
+  cornerOffsetY: number
   visAngle: number
   initialized: boolean
 }
@@ -50,24 +50,6 @@ const DIR_ANGLE: Record<Direction, number> = {
   right: Math.PI / 2,
   down: Math.PI,
   left: -Math.PI / 2,
-}
-
-function projectByDir(
-  x: number,
-  y: number,
-  dir: Direction,
-  distPx: number,
-  maxX: number,
-  maxY: number,
-): [number, number] {
-  if (distPx <= 0) return [x, y]
-  let nx = x
-  let ny = y
-  if (dir === 'up') ny -= distPx
-  else if (dir === 'down') ny += distPx
-  else if (dir === 'left') nx -= distPx
-  else nx += distPx
-  return [Math.max(0, Math.min(maxX, nx)), Math.max(0, Math.min(maxY, ny))]
 }
 
 function shortestAngleDiff(from: number, to: number): number {
@@ -129,7 +111,6 @@ export function BattleView({ buffer, onFrameTick }: BattleViewProps) {
     })
 
     const tankNodes = new Map<string, TankVisualNode>()
-    const bulletSmoothPos = new Map<number, { x: number; y: number }>()
 
     void initPromise.then(() => {
       if (disposed) {
@@ -182,8 +163,8 @@ export function BattleView({ buffer, onFrameTick }: BattleViewProps) {
           : ['#38e8ff', '#ffd166', '#ffffff']
         for (let i = 0; i < count; i += 1) {
           const angle = (Math.PI * 2 * i) / count + (Math.random() - 0.5) * 0.5
-          const speed = (big ? 0.09 : 0.05) + Math.random() * (big ? 0.18 : 0.09)
-          const maxLifeMs = (big ? 280 : 160) + Math.random() * 180
+          const speed = (big ? 0.1 : 0.05) + Math.random() * (big ? 0.18 : 0.09)
+          const maxLifeMs = (big ? 300 : 150) + Math.random() * 160
           particles.push({
             x: cx,
             y: cy,
@@ -210,7 +191,8 @@ export function BattleView({ buffer, onFrameTick }: BattleViewProps) {
         body.addChild(frameB)
 
         const shield = new Graphics()
-        shield.circle(0, 0, TANK_SIZE * SCALE * 0.64).stroke({ width: 2, color: '#38e8ff' })
+        shield.circle(0, 0, TANK_SIZE * SCALE * 0.66).stroke({ width: 2.5, color: '#38e8ff' })
+        shield.circle(0, 0, TANK_SIZE * SCALE * 0.54).stroke({ width: 1.5, color: '#ffd166' })
         shield.visible = false
 
         root.addChild(body)
@@ -237,8 +219,10 @@ export function BattleView({ buffer, onFrameTick }: BattleViewProps) {
           shield,
           label,
           color,
-          visX: 0,
-          visY: 0,
+          lastRawX: 0,
+          lastRawY: 0,
+          cornerOffsetX: 0,
+          cornerOffsetY: 0,
           visAngle: 0,
           initialized: false,
         }
@@ -291,7 +275,6 @@ export function BattleView({ buffer, onFrameTick }: BattleViewProps) {
           renderedStaticTerrainRef = tBuf
           lastRiverPhase = -1
           seenExplosionIds.clear()
-          bulletSmoothPos.clear()
           for (const node of tankNodes.values()) {
             node.initialized = false
           }
@@ -335,7 +318,7 @@ export function BattleView({ buffer, onFrameTick }: BattleViewProps) {
 
         if (shakeRemainMs > 0) {
           shakeRemainMs = Math.max(0, shakeRemainMs - dtMs)
-          const mag = (shakeRemainMs / 180) * 4.0
+          const mag = (shakeRemainMs / 180) * 4.2
           worldRoot.position.set((Math.random() - 0.5) * 2 * mag, (Math.random() - 0.5) * 2 * mag)
         } else if (worldRoot.x !== 0 || worldRoot.y !== 0) {
           worldRoot.position.set(0, 0)
@@ -345,20 +328,16 @@ export function BattleView({ buffer, onFrameTick }: BattleViewProps) {
 
         const sampled = activeBuf.sample(dtMs)
         if (!sampled) return
-        const { prev, curr, alpha, extrapolateMs } = sampled
+        const { prev, curr, alpha } = sampled
 
         const activeIds = new Set<string>()
         const treadAlt = Math.floor(animClockMs / 65) % 2 === 1
         const sz = TANK_SIZE * SCALE
         const half = sz / 2
-        // 连续二阶平滑追踪系数：既消除拐角 8px 栅格吸附硬跳，也无缝吸收航位推算回归误差
-        const posBlend = 1 - Math.exp(-dtMs / 20)
-        const rotLerp = 1 - Math.exp(-dtMs / 22)
+        const cornerDecay = Math.exp(-dtMs / 32)
+        const rotLerp = 1 - Math.exp(-dtMs / 20)
 
-        const logicalFieldW = 32 * BLOCK_SIZE - TANK_SIZE
-        const logicalFieldH = 24 * BLOCK_SIZE - TANK_SIZE
-
-        // 1. 坦克平滑追踪与渲染
+        // 1. 精确线性插值渲染坦克（无滞后漂移，仅拐角垂直吸附做平滑衰减）
         for (const tank of curr.tanks) {
           activeIds.add(tank.id)
           const node = getOrCreateTankNode(tank.id, tank.name, tank.color)
@@ -371,37 +350,44 @@ export function BattleView({ buffer, onFrameTick }: BattleViewProps) {
           }
 
           const prevTank = prev.tanks.find((p) => p.id === tank.id && p.alive)
-          let lx = prevTank ? lerpCoord(prevTank.pos[0], tank.pos[0], alpha) : tank.pos[0]
-          let ly = prevTank ? lerpCoord(prevTank.pos[1], tank.pos[1], alpha) : tank.pos[1]
-
-          if (extrapolateMs > 0 && tank.moving) {
-            ;[lx, ly] = projectByDir(
-              lx,
-              ly,
-              tank.face,
-              extrapolateMs * ARENA_TANK_SPEED,
-              logicalFieldW,
-              logicalFieldH,
-            )
-          }
-
-          const targetX = lx * SCALE
-          const targetY = ly * SCALE
+          const rawX = (prevTank ? lerpCoord(prevTank.x, tank.x, alpha) : tank.x) * SCALE
+          const rawY = (prevTank ? lerpCoord(prevTank.y, tank.y, alpha) : tank.y) * SCALE
           const targetAngle = DIR_ANGLE[tank.face]
 
-          if (!node.initialized || Math.hypot(targetX - node.visX, targetY - node.visY) > 64) {
-            node.visX = targetX
-            node.visY = targetY
+          if (!node.initialized) {
+            node.lastRawX = rawX
+            node.lastRawY = rawY
+            node.cornerOffsetX = 0
+            node.cornerOffsetY = 0
             node.visAngle = targetAngle
             node.initialized = true
           } else {
-            node.visX += (targetX - node.visX) * posBlend
-            node.visY += (targetY - node.visY) * posBlend
+            const dx = rawX - node.lastRawX
+            const dy = rawY - node.lastRawY
+            // 仅捕获垂直于当前行驶方向的 8px 通道对齐小幅跳变（避免直线行驶有任何滞后）
+            if (
+              (tank.face === 'up' || tank.face === 'down') &&
+              Math.abs(dx) > 1.5 &&
+              Math.abs(dx) <= 10
+            ) {
+              node.cornerOffsetX -= dx
+            }
+            if (
+              (tank.face === 'left' || tank.face === 'right') &&
+              Math.abs(dy) > 1.5 &&
+              Math.abs(dy) <= 10
+            ) {
+              node.cornerOffsetY -= dy
+            }
+            node.cornerOffsetX *= cornerDecay
+            node.cornerOffsetY *= cornerDecay
+            node.lastRawX = rawX
+            node.lastRawY = rawY
             node.visAngle += shortestAngleDiff(node.visAngle, targetAngle) * rotLerp
           }
 
-          const cx = node.visX + half
-          const cy = node.visY + half
+          const cx = rawX + node.cornerOffsetX + half
+          const cy = rawY + node.cornerOffsetY + half
 
           node.root.visible = true
           node.root.position.set(cx, cy)
@@ -413,7 +399,8 @@ export function BattleView({ buffer, onFrameTick }: BattleViewProps) {
 
           if (tank.helmetMs > 0) {
             node.shield.visible = true
-            node.shield.alpha = 0.5 + 0.35 * Math.sin(animClockMs * 0.02)
+            node.shield.rotation += dtMs * 0.005
+            node.shield.alpha = 0.65 + 0.3 * Math.sin(animClockMs * 0.025)
           } else {
             node.shield.visible = false
           }
@@ -431,39 +418,11 @@ export function BattleView({ buffer, onFrameTick }: BattleViewProps) {
           }
         }
 
-        // 2. 高速炮弹插值 + 航位推算 + 平滑过滤
-        const activeBulletIds = new Set<number>()
-        const bulletBlend = 1 - Math.exp(-dtMs / 12)
+        // 2. 精确线性插值渲染炮弹（零滞后、出膛贴合炮口、命中点分毫不差！）
         for (const b of curr.bullets) {
-          activeBulletIds.add(b.id)
           const prevB = prev.bullets.find((pb) => pb.id === b.id)
-          let lbx = prevB ? lerpCoord(prevB.pos[0], b.pos[0], alpha) : b.pos[0]
-          let lby = prevB ? lerpCoord(prevB.pos[1], b.pos[1], alpha) : b.pos[1]
-
-          if (extrapolateMs > 0) {
-            ;[lbx, lby] = projectByDir(
-              lbx,
-              lby,
-              b.dir,
-              extrapolateMs * ARENA_BULLET_SPEED,
-              32 * BLOCK_SIZE - BULLET_SIZE,
-              24 * BLOCK_SIZE - BULLET_SIZE,
-            )
-          }
-
-          const targetBx = lbx * SCALE
-          const targetBy = lby * SCALE
-          let bSmooth = bulletSmoothPos.get(b.id)
-          if (!bSmooth || Math.hypot(targetBx - bSmooth.x, targetBy - bSmooth.y) > 80) {
-            bSmooth = { x: targetBx, y: targetBy }
-            bulletSmoothPos.set(b.id, bSmooth)
-          } else {
-            bSmooth.x += (targetBx - bSmooth.x) * bulletBlend
-            bSmooth.y += (targetBy - bSmooth.y) * bulletBlend
-          }
-
-          const bx = bSmooth.x
-          const by = bSmooth.y
+          const bx = (prevB ? lerpCoord(prevB.x, b.x, alpha) : b.x) * SCALE
+          const by = (prevB ? lerpCoord(prevB.y, b.y, alpha) : b.y) * SCALE
           const bSz = BULLET_SIZE * SCALE
 
           let trailX = bx
@@ -476,20 +435,14 @@ export function BattleView({ buffer, onFrameTick }: BattleViewProps) {
           fxGraphics.roundRect(trailX, trailY, bSz, bSz, 2).fill({ color: '#ff6b35', alpha: 0.45 })
           fxGraphics
             .roundRect(bx - 1, by - 1, bSz + 2, bSz + 2, 3)
-            .fill({ color: '#ff9f1c', alpha: 0.8 })
+            .fill({ color: '#ff9f1c', alpha: 0.85 })
           fxGraphics.roundRect(bx, by, bSz, bSz, 2).fill('#ffffff')
         }
 
-        for (const bid of bulletSmoothPos.keys()) {
-          if (!activeBulletIds.has(bid)) {
-            bulletSmoothPos.delete(bid)
-          }
-        }
-
-        // 3. 爆炸与粒子
+        // 3. 爆炸冲击波与碎片粒子
         for (const exp of curr.explosions) {
-          const ex = exp.pos[0] * SCALE
-          const ey = exp.pos[1] * SCALE
+          const ex = exp.x * SCALE
+          const ey = exp.y * SCALE
 
           if (!seenExplosionIds.has(exp.id)) {
             seenExplosionIds.add(exp.id)
@@ -498,8 +451,8 @@ export function BattleView({ buffer, onFrameTick }: BattleViewProps) {
               if (first !== undefined) seenExplosionIds.delete(first)
             }
             if (exp.kind === 'big') {
-              shakeRemainMs = 170
-              spawnParticles(ex, ey, 16, true)
+              shakeRemainMs = 180
+              spawnParticles(ex, ey, 18, true)
             } else {
               spawnParticles(ex, ey, 6, false)
             }
@@ -508,16 +461,16 @@ export function BattleView({ buffer, onFrameTick }: BattleViewProps) {
           const radiusMap: Record<string, number> = {
             s0: 9,
             s1: 15,
-            s2: 20,
-            b0: 34,
-            b1: 44,
+            s2: 21,
+            b0: 36,
+            b1: 46,
           }
           const r = radiusMap[exp.shape] ?? 14
           if (exp.kind === 'big') {
-            fxGraphics.circle(ex, ey, r * 1.15).stroke({ width: 3, color: '#ff9f1c', alpha: 0.85 })
+            fxGraphics.circle(ex, ey, r * 1.18).stroke({ width: 3, color: '#ff9f1c', alpha: 0.9 })
           }
-          fxGraphics.circle(ex, ey, r).fill({ color: '#ff4d29', alpha: 0.82 })
-          fxGraphics.circle(ex, ey, r * 0.62).fill({ color: '#ffd54f', alpha: 0.92 })
+          fxGraphics.circle(ex, ey, r).fill({ color: '#ff4d29', alpha: 0.85 })
+          fxGraphics.circle(ex, ey, r * 0.62).fill({ color: '#ffd54f', alpha: 0.94 })
           fxGraphics.circle(ex, ey, r * 0.3).fill('#ffffff')
         }
 
@@ -549,7 +502,6 @@ export function BattleView({ buffer, onFrameTick }: BattleViewProps) {
           node.label.destroy()
         }
         tankNodes.clear()
-        bulletSmoothPos.clear()
         try {
           app.destroy(true)
         } catch {

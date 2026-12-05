@@ -18,6 +18,7 @@ import type { Point } from '../types'
 interface BulletCollisions {
   rects: Rect[]
   explode: boolean
+  sparkOnly: boolean
   any: boolean
   hitBrick: boolean
   hitSteel: boolean
@@ -29,6 +30,7 @@ function emptyCollisions(): BulletCollisions {
   return {
     rects: [],
     explode: false,
+    sparkOnly: false,
     any: false,
     hitBrick: false,
     hitSteel: false,
@@ -98,21 +100,46 @@ export function updateBullets(
     return c
   }
 
-  // 2. 子弹对撞（双方抵消，截断轨迹，不产生爆炸）
+  // 预检哪些飞行中的子弹（ageTicks >= 1）本帧已经直接命中了敌方车体：
+  // 防止挨打坦克在同一帧刚刷出 ageTicks=0 的炮口新子弹把必死一击“隐形抵消”！
+  const lethalOnHullBulletIds = new Set<number>()
+  for (const b of bullets) {
+    if (b.ageTicks === 0) continue
+    const mbr = bulletMBR(b)
+    for (const tank of tanks) {
+      if (!tank.alive || tank.ownerId === b.ownerId) continue
+      if (b.teamId != null && b.teamId === tank.teamId) continue
+      if (testCollide(tank.rect(), mbr, 0.4)) {
+        lethalOnHullBulletIds.add(b.bulletId)
+        break
+      }
+    }
+  }
+
+  // 2. 子弹空中对撞（产生可见小火花爆炸；但刚出膛 0 帧的子弹不能抵消已命中自身车体的敌弹）
   for (let i = 0; i < bullets.length; i += 1) {
     for (let j = i + 1; j < bullets.length; j += 1) {
-      if (bullets[i].ownerId === bullets[j].ownerId) continue
-      const hit = getBulletCollision(bullets[i], bullets[j], delta)
+      const bi = bullets[i]
+      const bj = bullets[j]
+      if (bi.ownerId === bj.ownerId) continue
+      if (
+        (bi.ageTicks === 0 && lethalOnHullBulletIds.has(bj.bulletId)) ||
+        (bj.ageTicks === 0 && lethalOnHullBulletIds.has(bi.bulletId))
+      ) {
+        continue
+      }
+      const hit = getBulletCollision(bi, bj, delta)
       if (hit != null) {
         const [p1, p2] = hit
-        const c1 = info(bullets[i])
-        const c2 = info(bullets[j])
+        const c1 = info(bi)
+        const c2 = info(bj)
         c1.any = true
         c2.any = true
+        c1.sparkOnly = true
         c1.rects.push({ x: p1.x, y: p1.y, width: 0, height: 0 })
         c2.rects.push({ x: p2.x, y: p2.y, width: 0, height: 0 })
-        keepEarlier(bullets[i], c1, p1)
-        keepEarlier(bullets[j], c2, p2)
+        keepEarlier(bi, c1, p1)
+        keepEarlier(bj, c2, p2)
       }
     }
   }
@@ -125,11 +152,55 @@ export function updateBullets(
     }
   }
 
-  // 3. 砖块 / 钢块 / 矩形边界检测
+  // 3. 子弹 vs 坦克（优先于末端墙体检测，且放宽 0.4px 边缘判定使视觉擦中必死！）
+  const killedTankIdsThisStep = new Set<number>()
+  for (const b of bullets) {
+    const c = info(b)
+    if (c.sparkOnly) continue // 已在空中与敌弹对撞抵消
+
+    const mbr = bulletMBR(b)
+    for (const tank of tanks) {
+      if (!tank.alive || tank.ownerId === b.ownerId || killedTankIdsThisStep.has(tank.tankId)) {
+        continue
+      }
+      if (b.teamId != null && b.teamId === tank.teamId) {
+        continue
+      }
+      if (!testCollide(tank.rect(), mbr, 0.4)) {
+        continue
+      }
+      c.any = true
+      if (tank.helmetDuration > 0) {
+        c.sparkOnly = true
+        outcome.hits.push({ bullet: b, target: tank, blockedByHelmet: true })
+        break
+      }
+      c.explode = true
+      c.rects.push(tank.rect())
+      outcome.hits.push({ bullet: b, target: tank, blockedByHelmet: false })
+      if (tank.hp <= b.power) {
+        killedTankIdsThisStep.add(tank.tankId)
+      }
+      break
+    }
+  }
+
+  // 若某坦克在本帧已被击穿，其同帧刚刷出的 0 帧炮口子弹一并作废
+  if (killedTankIdsThisStep.size > 0) {
+    for (const b of bullets) {
+      if (b.ageTicks === 0 && killedTankIdsThisStep.has(b.tankId)) {
+        b.dead = true
+      }
+    }
+  }
+
+  // 4. 砖块 / 钢块 / 矩形边界检测
   const border = borderCollisionRect(fieldWidth, fieldHeight)
   for (const b of bullets) {
+    if (b.dead) continue
     const mbr = bulletMBR(b)
     const c = info(b)
+    if (c.any) continue // 已命中坦克或对撞
 
     for (const idx of map.brickIndicesIn(mbr)) {
       c.any = true
@@ -156,43 +227,20 @@ export function updateBullets(
     }
   }
 
-  // 4. 子弹 vs 坦克（FFA 混战：除自己与同队外均可命中）
-  for (const b of bullets) {
-    const mbr = bulletMBR(b)
-    const c = info(b)
-    for (const tank of tanks) {
-      if (!tank.alive || tank.ownerId === b.ownerId) {
-        continue
-      }
-      if (b.teamId != null && b.teamId === tank.teamId) {
-        continue
-      }
-      if (!testCollide(tank.rect(), mbr, -0.02)) {
-        continue
-      }
-      c.any = true
-      if (tank.helmetDuration > 0) {
-        // 护盾格挡时仍生成小火花反馈，让观众清晰看到子弹撞在无敌护盾上
-        explosions.push(
-          new Explosion(allocateExplosionId(), { x: b.x + 2, y: b.y + 2 }, 'small'),
-        )
-        outcome.hits.push({ bullet: b, target: tank, blockedByHelmet: true })
-        break
-      }
-      c.explode = true
-      c.rects.push(tank.rect())
-      outcome.hits.push({ bullet: b, target: tank, blockedByHelmet: false })
-      break
-    }
-  }
-
   // 5. 结算爆炸落点与地形破坏
   for (const b of bullets) {
+    if (b.dead) continue
     const c = infoMap.get(b.bulletId)
     if (c == null || !c.any) {
+      b.ageTicks += 1
       continue
     }
     b.dead = true
+
+    if (c.sparkOnly && !c.explode) {
+      explosions.push(new Explosion(allocateExplosionId(), { x: b.x + 2, y: b.y + 2 }, 'small'))
+      continue
+    }
 
     if (!c.explode) {
       continue
